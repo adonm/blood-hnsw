@@ -18,13 +18,13 @@ Pure-[Blood](https://github.com/anomalyco/blood) (`caps: []`, zero runtime depen
 Add `hnsw` to your Blood package (targets Blood `v0.0.19`):
 
 ```sh
-blood pkg add --name hnsw github:adonm/blood-hnsw@v0.1.0
+blood pkg add --name hnsw github:adonm/blood-hnsw@v0.2.0
 ```
 
 Or add the dependency directly in `package.blood`:
 
 ```blood
-deps: [Dep { name: "hnsw", source: .Git { url: "https://github.com/adonm/blood-hnsw.git", tag: "v0.1.0" } }]
+deps: [Dep { name: "hnsw", source: .Git { url: "https://github.com/adonm/blood-hnsw.git", tag: "v0.2.0" } }]
 ```
 
 ## Usage

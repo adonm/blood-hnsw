@@ -3,7 +3,7 @@
 /// Zero `unsafe`, zero FFI, zero runtime dependencies, `caps: []`.
 Package {
     name: "hnsw"
-    version: "0.1.0"
+    version: "0.2.0"
     caps: []
     test_deps: [Dep { name: "verify", source: .Blood }]
 }
