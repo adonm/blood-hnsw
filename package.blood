@@ -1,5 +1,5 @@
-/// `hnsw`: pure-Blood SIMD `f32x4` vector similarity (cosine/L2/L1/inner product)
-/// and HNSW approximate nearest-neighbor index with Zstd binary persistence.
+/// `hnsw`: pure-Blood SIMD `f32x8` / `i8x16.sdot` vector similarity (cosine/L2/L1/IP/SQ8)
+/// and flat-arena HNSW approximate nearest-neighbor index with Zstd binary persistence.
 /// Zero `unsafe`, zero FFI, zero runtime dependencies, `caps: []`.
 Package {
     name: "hnsw"

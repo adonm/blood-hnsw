@@ -1,0 +1,141 @@
+namespace hnsw
+
+@overflow(wrap)
+priv fn bench_rng(state: u64) -> u64 {
+    let x = state ^ (state << 13)
+    x ^= x >> 7
+    x ^= x << 17
+    x
+}
+
+priv fn bench_make_vec(mut state: u64, dim: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(dim)
+    for _i in 0..dim {
+        state = bench_rng(state)
+        let u = ((state >> 11).to_f64() / 9007199254740992.0) * 2.0 - 1.0
+        out.push(u.to_f32())
+    }
+    out
+}
+
+priv fn bench_make_i8_vec(mut state: u64, dim: u64) -> Vec<i8> {
+    let out: Vec<i8> = Vec.with_capacity(dim)
+    for _i in 0..dim {
+        state = bench_rng(state)
+        let v = ((state % 255).to_i64() - 127).to_i8()
+        out.push(v)
+    }
+    out
+}
+
+pub fn bench_inner_product_384(mut b: std.perf.Bencher) -> u64 {
+    let rng: u64 = 12345
+    let va = bench_make_vec(mut rng, 384)
+    let vb = bench_make_vec(mut rng, 384)
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc.wrapping_add(std.f64.to_bits(inner_product(va.view_of(), vb.view_of())))
+    }
+    acc
+}
+
+pub fn bench_l2_sq_384(mut b: std.perf.Bencher) -> u64 {
+    let rng: u64 = 12345
+    let va = bench_make_vec(mut rng, 384)
+    let vb = bench_make_vec(mut rng, 384)
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc.wrapping_add(std.f64.to_bits(l2_sq(va.view_of(), vb.view_of())))
+    }
+    acc
+}
+
+pub fn bench_sdot_i8_384(mut b: std.perf.Bencher) -> u64 {
+    let rng: u64 = 12345
+    let va = bench_make_i8_vec(mut rng, 384)
+    let vb = bench_make_i8_vec(mut rng, 384)
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc.wrapping_add(sdot_i8(va.view_of(), vb.view_of()).to_u64())
+    }
+    acc
+}
+
+pub fn bench_search_alloc_1000x128(mut b: std.perf.Bencher) -> u64 {
+    let rng: u64 = 42
+    let idx = Index.new(Config { dim: 128, metric: .Cosine, m: 16, ef_construction: 64, ef_search: 64 })
+    for i in 0..1000 {
+        let v = bench_make_vec(mut rng, 128)
+        let _ = try idx.insert(i, v.view_of())
+    }
+    let q = bench_make_vec(mut rng, 128)
+    let acc: u64 = 0
+    while b.step() {
+        let hits = idx.search(q.view_of(), 10)
+        if !hits.is_empty() {
+            acc = acc.wrapping_add(hits[0].doc_id)
+        }
+    }
+    acc
+}
+
+pub fn bench_search_workspace_cosine_1000x128(mut b: std.perf.Bencher) -> u64 {
+    let rng: u64 = 42
+    let idx = Index.new(Config { dim: 128, metric: .Cosine, m: 16, ef_construction: 64, ef_search: 64 })
+    for i in 0..1000 {
+        let v = bench_make_vec(mut rng, 128)
+        let _ = try idx.insert(i, v.view_of())
+    }
+    let q = bench_make_vec(mut rng, 128)
+    let ws = idx.workspace(64)
+    let out: Vec<Hit> = Vec.with_capacity(10)
+    let acc: u64 = 0
+    while b.step() {
+        idx.search_with(q.view_of(), 10, 64, mut ws, mut out)
+        if !out.is_empty() {
+            acc = acc.wrapping_add(out[0].doc_id)
+        }
+    }
+    acc
+}
+
+pub fn bench_search_workspace_l2_1000x128(mut b: std.perf.Bencher) -> u64 {
+    let rng: u64 = 42
+    let idx = Index.new(Config { dim: 128, metric: .L2, m: 16, ef_construction: 64, ef_search: 64 })
+    for i in 0..1000 {
+        let v = bench_make_vec(mut rng, 128)
+        let _ = try idx.insert(i, v.view_of())
+    }
+    let q = bench_make_vec(mut rng, 128)
+    let ws = idx.workspace(64)
+    let out: Vec<Hit> = Vec.with_capacity(10)
+    let acc: u64 = 0
+    while b.step() {
+        idx.search_with(q.view_of(), 10, 64, mut ws, mut out)
+        if !out.is_empty() {
+            acc = acc.wrapping_add(out[0].doc_id)
+        }
+    }
+    acc
+}
+
+pub fn bench_search_sq8_rescore_1000x128(mut b: std.perf.Bencher) -> u64 {
+    let rng: u64 = 42
+    let idx = Index.new(Config { dim: 128, metric: .Cosine, m: 16, ef_construction: 64, ef_search: 64 })
+    for i in 0..1000 {
+        let v = bench_make_vec(mut rng, 128)
+        let _ = try idx.insert(i, v.view_of())
+    }
+    let sq8 = Sq8Index.from_index(move idx)
+    let q = bench_make_vec(mut rng, 128)
+    let ws = sq8.workspace(64)
+    let out: Vec<Hit> = Vec.with_capacity(10)
+    let acc: u64 = 0
+    while b.step() {
+        sq8.search_with(q.view_of(), 10, 64, 32, mut ws, mut out)
+        if !out.is_empty() {
+            acc = acc.wrapping_add(out[0].doc_id)
+        }
+    }
+    acc
+}

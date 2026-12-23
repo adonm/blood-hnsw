@@ -88,38 +88,56 @@ pub fn format_vec_f32(v: [f32]) -> str {
 }
 
 // ============================================================================
-// SIMD-Accelerated Distance Kernels (`std.simd.f32x4` + scalar tail)
+// SIMD-Accelerated Distance Kernels (`std.simd.f32x8` + `std.simd.i8x16.sdot`)
 // ============================================================================
 
-priv fn reduce_f32x4_to_f64(v: simd<f32, 4>) -> f64 {
-    std.simd.f32x4.lane(v, 0).to_f64()
-        + std.simd.f32x4.lane(v, 1).to_f64()
-        + std.simd.f32x4.lane(v, 2).to_f64()
-        + std.simd.f32x4.lane(v, 3).to_f64()
-}
-
-/// SIMD-accelerated dot product (`sum(a[i] * b[i])`).
+/// SIMD-accelerated dot product (`sum(a[i] * b[i])`), 4x-unrolled `f32x8.fma`.
+@inline
 pub fn inner_product(a: [f32], b: [f32]) -> f64 {
     let n = std.num.min(a.len(), b.len())
-    let acc0 = std.simd.f32x4.splat(0.0)
-    let acc1 = std.simd.f32x4.splat(0.0)
+    let acc0 = std.simd.f32x8.splat(0.0)
     let i: u64 = 0
+    if n >= 32 {
+        let acc1 = std.simd.f32x8.splat(0.0)
+        let acc2 = std.simd.f32x8.splat(0.0)
+        let acc3 = std.simd.f32x8.splat(0.0)
+        while i + 32 <= n {
+            acc0 = std.simd.f32x8.fma(
+                std.simd.f32x8.load_slice(a, i),
+                std.simd.f32x8.load_slice(b, i),
+                acc0,
+            )
+            acc1 = std.simd.f32x8.fma(
+                std.simd.f32x8.load_slice(a, i + 8),
+                std.simd.f32x8.load_slice(b, i + 8),
+                acc1,
+            )
+            acc2 = std.simd.f32x8.fma(
+                std.simd.f32x8.load_slice(a, i + 16),
+                std.simd.f32x8.load_slice(b, i + 16),
+                acc2,
+            )
+            acc3 = std.simd.f32x8.fma(
+                std.simd.f32x8.load_slice(a, i + 24),
+                std.simd.f32x8.load_slice(b, i + 24),
+                acc3,
+            )
+            i += 32
+        }
+        acc0 = std.simd.f32x8.add(
+            std.simd.f32x8.add(acc0, acc1),
+            std.simd.f32x8.add(acc2, acc3),
+        )
+    }
     while i + 8 <= n {
-        let va0 = std.simd.f32x4.load_slice(a, i)
-        let vb0 = std.simd.f32x4.load_slice(b, i)
-        let va1 = std.simd.f32x4.load_slice(a, i + 4)
-        let vb1 = std.simd.f32x4.load_slice(b, i + 4)
-        acc0 = std.simd.f32x4.fma(va0, vb0, acc0)
-        acc1 = std.simd.f32x4.fma(va1, vb1, acc1)
+        acc0 = std.simd.f32x8.fma(
+            std.simd.f32x8.load_slice(a, i),
+            std.simd.f32x8.load_slice(b, i),
+            acc0,
+        )
         i += 8
     }
-    while i + 4 <= n {
-        let va = std.simd.f32x4.load_slice(a, i)
-        let vb = std.simd.f32x4.load_slice(b, i)
-        acc0 = std.simd.f32x4.fma(va, vb, acc0)
-        i += 4
-    }
-    let total = reduce_f32x4_to_f64(acc0) + reduce_f32x4_to_f64(acc1)
+    let total = std.simd.f32x8.reduce_add(acc0).to_f64()
     while i < n {
         total += a[i].to_f64() * b[i].to_f64()
         i += 1
@@ -136,21 +154,42 @@ pub fn negative_inner_product(a: [f32], b: [f32]) -> f64 {
 pub fn cosine_similarity(a: [f32], b: [f32]) -> f64 {
     let n = std.num.min(a.len(), b.len())
     if n == 0 { return 0.0 }
-    let dot_v = std.simd.f32x4.splat(0.0)
-    let na_v = std.simd.f32x4.splat(0.0)
-    let nb_v = std.simd.f32x4.splat(0.0)
+    let dot0 = std.simd.f32x8.splat(0.0)
+    let na0 = std.simd.f32x8.splat(0.0)
+    let nb0 = std.simd.f32x8.splat(0.0)
     let i: u64 = 0
-    while i + 4 <= n {
-        let va = std.simd.f32x4.load_slice(a, i)
-        let vb = std.simd.f32x4.load_slice(b, i)
-        dot_v = std.simd.f32x4.fma(va, vb, dot_v)
-        na_v = std.simd.f32x4.fma(va, va, na_v)
-        nb_v = std.simd.f32x4.fma(vb, vb, nb_v)
-        i += 4
+    if n >= 16 {
+        let dot1 = std.simd.f32x8.splat(0.0)
+        let na1 = std.simd.f32x8.splat(0.0)
+        let nb1 = std.simd.f32x8.splat(0.0)
+        while i + 16 <= n {
+            let va0 = std.simd.f32x8.load_slice(a, i)
+            let vb0 = std.simd.f32x8.load_slice(b, i)
+            let va1 = std.simd.f32x8.load_slice(a, i + 8)
+            let vb1 = std.simd.f32x8.load_slice(b, i + 8)
+            dot0 = std.simd.f32x8.fma(va0, vb0, dot0)
+            na0 = std.simd.f32x8.fma(va0, va0, na0)
+            nb0 = std.simd.f32x8.fma(vb0, vb0, nb0)
+            dot1 = std.simd.f32x8.fma(va1, vb1, dot1)
+            na1 = std.simd.f32x8.fma(va1, va1, na1)
+            nb1 = std.simd.f32x8.fma(vb1, vb1, nb1)
+            i += 16
+        }
+        dot0 = std.simd.f32x8.add(dot0, dot1)
+        na0 = std.simd.f32x8.add(na0, na1)
+        nb0 = std.simd.f32x8.add(nb0, nb1)
     }
-    let dot = reduce_f32x4_to_f64(dot_v)
-    let na = reduce_f32x4_to_f64(na_v)
-    let nb = reduce_f32x4_to_f64(nb_v)
+    while i + 8 <= n {
+        let va = std.simd.f32x8.load_slice(a, i)
+        let vb = std.simd.f32x8.load_slice(b, i)
+        dot0 = std.simd.f32x8.fma(va, vb, dot0)
+        na0 = std.simd.f32x8.fma(va, va, na0)
+        nb0 = std.simd.f32x8.fma(vb, vb, nb0)
+        i += 8
+    }
+    let dot = std.simd.f32x8.reduce_add(dot0).to_f64()
+    let na = std.simd.f32x8.reduce_add(na0).to_f64()
+    let nb = std.simd.f32x8.reduce_add(nb0).to_f64()
     while i < n {
         let xa = a[i].to_f64()
         let xb = b[i].to_f64()
@@ -169,39 +208,65 @@ pub fn cosine_distance(a: [f32], b: [f32]) -> f64 {
     1.0 - cosine_similarity(a, b)
 }
 
-/// SIMD-accelerated Euclidean (L2) distance.
-pub fn l2_distance(a: [f32], b: [f32]) -> f64 {
+/// SIMD-accelerated squared Euclidean (L2^2) distance, 4x-unrolled `f32x8.fma`.
+@inline
+pub fn l2_sq(a: [f32], b: [f32]) -> f64 {
     let n = std.num.min(a.len(), b.len())
-    let acc0 = std.simd.f32x4.splat(0.0)
-    let acc1 = std.simd.f32x4.splat(0.0)
+    let acc0 = std.simd.f32x8.splat(0.0)
     let i: u64 = 0
+    if n >= 32 {
+        let acc1 = std.simd.f32x8.splat(0.0)
+        let acc2 = std.simd.f32x8.splat(0.0)
+        let acc3 = std.simd.f32x8.splat(0.0)
+        while i + 32 <= n {
+            let d0 = std.simd.f32x8.sub(
+                std.simd.f32x8.load_slice(a, i),
+                std.simd.f32x8.load_slice(b, i),
+            )
+            let d1 = std.simd.f32x8.sub(
+                std.simd.f32x8.load_slice(a, i + 8),
+                std.simd.f32x8.load_slice(b, i + 8),
+            )
+            let d2 = std.simd.f32x8.sub(
+                std.simd.f32x8.load_slice(a, i + 16),
+                std.simd.f32x8.load_slice(b, i + 16),
+            )
+            let d3 = std.simd.f32x8.sub(
+                std.simd.f32x8.load_slice(a, i + 24),
+                std.simd.f32x8.load_slice(b, i + 24),
+            )
+            acc0 = std.simd.f32x8.fma(d0, d0, acc0)
+            acc1 = std.simd.f32x8.fma(d1, d1, acc1)
+            acc2 = std.simd.f32x8.fma(d2, d2, acc2)
+            acc3 = std.simd.f32x8.fma(d3, d3, acc3)
+            i += 32
+        }
+        acc0 = std.simd.f32x8.add(
+            std.simd.f32x8.add(acc0, acc1),
+            std.simd.f32x8.add(acc2, acc3),
+        )
+    }
     while i + 8 <= n {
-        let d0 = std.simd.f32x4.sub(
-            std.simd.f32x4.load_slice(a, i),
-            std.simd.f32x4.load_slice(b, i),
+        let d = std.simd.f32x8.sub(
+            std.simd.f32x8.load_slice(a, i),
+            std.simd.f32x8.load_slice(b, i),
         )
-        let d1 = std.simd.f32x4.sub(
-            std.simd.f32x4.load_slice(a, i + 4),
-            std.simd.f32x4.load_slice(b, i + 4),
-        )
-        acc0 = std.simd.f32x4.fma(d0, d0, acc0)
-        acc1 = std.simd.f32x4.fma(d1, d1, acc1)
+        acc0 = std.simd.f32x8.fma(d, d, acc0)
         i += 8
     }
-    while i + 4 <= n {
-        let d = std.simd.f32x4.sub(
-            std.simd.f32x4.load_slice(a, i),
-            std.simd.f32x4.load_slice(b, i),
-        )
-        acc0 = std.simd.f32x4.fma(d, d, acc0)
-        i += 4
-    }
-    let sum_sq = reduce_f32x4_to_f64(acc0) + reduce_f32x4_to_f64(acc1)
+    let sum_sq = std.simd.f32x8.reduce_add(acc0).to_f64()
     while i < n {
         let diff = a[i].to_f64() - b[i].to_f64()
         sum_sq += diff * diff
         i += 1
     }
+    if sum_sq <= 0.0 { return 0.0 }
+    sum_sq
+}
+
+/// SIMD-accelerated Euclidean (L2) distance.
+pub fn l2_distance(a: [f32], b: [f32]) -> f64 {
+    let sum_sq = l2_sq(a, b)
     if sum_sq <= 0.0 { return 0.0 }
     std.f64.sqrt(sum_sq)
 }
@@ -209,19 +274,40 @@ pub fn l2_distance(a: [f32], b: [f32]) -> f64 {
 /// SIMD-accelerated Manhattan (L1) distance.
 pub fn l1_distance(a: [f32], b: [f32]) -> f64 {
     let n = std.num.min(a.len(), b.len())
-    let acc = std.simd.f32x4.splat(0.0)
+    let acc0 = std.simd.f32x8.splat(0.0)
     let i: u64 = 0
-    while i + 4 <= n {
-        let d = std.simd.f32x4.abs(
-            std.simd.f32x4.sub(
-                std.simd.f32x4.load_slice(a, i),
-                std.simd.f32x4.load_slice(b, i),
+    if n >= 16 {
+        let acc1 = std.simd.f32x8.splat(0.0)
+        while i + 16 <= n {
+            let d0 = std.simd.f32x8.abs(
+                std.simd.f32x8.sub(
+                    std.simd.f32x8.load_slice(a, i),
+                    std.simd.f32x8.load_slice(b, i),
+                ),
+            )
+            let d1 = std.simd.f32x8.abs(
+                std.simd.f32x8.sub(
+                    std.simd.f32x8.load_slice(a, i + 8),
+                    std.simd.f32x8.load_slice(b, i + 8),
+                ),
+            )
+            acc0 = std.simd.f32x8.add(acc0, d0)
+            acc1 = std.simd.f32x8.add(acc1, d1)
+            i += 16
+        }
+        acc0 = std.simd.f32x8.add(acc0, acc1)
+    }
+    while i + 8 <= n {
+        let d = std.simd.f32x8.abs(
+            std.simd.f32x8.sub(
+                std.simd.f32x8.load_slice(a, i),
+                std.simd.f32x8.load_slice(b, i),
             ),
         )
-        acc = std.simd.f32x4.add(acc, d)
-        i += 4
+        acc0 = std.simd.f32x8.add(acc0, d)
+        i += 8
     }
-    let total = reduce_f32x4_to_f64(acc)
+    let total = std.simd.f32x8.reduce_add(acc0).to_f64()
     while i < n {
         total += std.f64.abs(a[i].to_f64() - b[i].to_f64())
         i += 1
@@ -241,12 +327,12 @@ pub fn normalize_vec(v: [f32]) -> Vec<f32> {
     let inv = (1.0 / std.f64.sqrt(norm_sq)).to_f32()
     for _i in 0..n { out.push(0.0) }
     let dst = out.slice_mut(0, n)
-    let scale = std.simd.f32x4.splat(inv)
+    let scale = std.simd.f32x8.splat(inv)
     let i: u64 = 0
-    while i + 4 <= n {
-        let vv = std.simd.f32x4.load_slice(v, i)
-        std.simd.f32x4.store_slice(std.simd.f32x4.mul(vv, scale), mut dst, i)
-        i += 4
+    while i + 8 <= n {
+        let vv = std.simd.f32x8.load_slice(v, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(vv, scale), mut dst, i)
+        i += 8
     }
     while i < n {
         dst[i] = v[i] * inv
@@ -256,7 +342,138 @@ pub fn normalize_vec(v: [f32]) -> Vec<f32> {
 }
 
 // ============================================================================
-// Pure-Blood HNSW Approximate Nearest-Neighbor Index
+// SQ8 (`i8`) Scalar Quantization & SIMD `i8x16.sdot` Dot Product
+// ============================================================================
+
+/// SIMD-accelerated signed 8-bit integer dot product using `std.simd.i8x16.sdot`.
+@inline
+pub fn sdot_i8(a: [i8], b: [i8]) -> i32 {
+    let n = std.num.min(a.len(), b.len())
+    let acc0 = std.simd.i32x4.splat(0)
+    let i: u64 = 0
+    if n >= 32 {
+        let acc1 = std.simd.i32x4.splat(0)
+        while i + 32 <= n {
+            acc0 = std.simd.i8x16.sdot(
+                acc0,
+                std.simd.i8x16.load_slice(a, i),
+                std.simd.i8x16.load_slice(b, i),
+            )
+            acc1 = std.simd.i8x16.sdot(
+                acc1,
+                std.simd.i8x16.load_slice(a, i + 16),
+                std.simd.i8x16.load_slice(b, i + 16),
+            )
+            i += 32
+        }
+        acc0 = std.simd.i32x4.wrapping_add(acc0, acc1)
+    }
+    while i + 16 <= n {
+        acc0 = std.simd.i8x16.sdot(
+            acc0,
+            std.simd.i8x16.load_slice(a, i),
+            std.simd.i8x16.load_slice(b, i),
+        )
+        i += 16
+    }
+    let total = std.simd.i32x4.reduce_add(acc0)
+    while i < n {
+        total = total.wrapping_add(a[i].to_i32() * b[i].to_i32())
+        i += 1
+    }
+    total
+}
+
+/// Symmetric SQ8 (`i8`) scalar quantizer mapping `f32` values into `[-127, 127]`.
+@derive(Copy, Show)
+pub struct Quantizer {
+    pub scale: f32
+    pub inv_scale: f32
+}
+
+/// Create a symmetric SQ8 `Quantizer` from the maximum absolute magnitude `max_abs`.
+pub fn Quantizer.from_max_abs(max_abs: f32) -> Quantizer {
+    if max_abs <= 0.0 || !std.f32.is_finite(max_abs) {
+        return Quantizer { scale: 1.0, inv_scale: 0.0 }
+    }
+    Quantizer {
+        scale: max_abs / 127.0
+        inv_scale: 127.0 / max_abs
+    }
+}
+
+/// Fit a symmetric SQ8 `Quantizer` to the dynamic range of `v`.
+pub fn Quantizer.from_slice(v: [f32]) -> Quantizer {
+    let n = v.len()
+    let max_v = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let av = std.simd.f32x8.abs(std.simd.f32x8.load_slice(v, i))
+        max_v = std.simd.f32x8.max(max_v, av)
+        i += 8
+    }
+    let max_abs = std.simd.f32x8.reduce_max(max_v)
+    while i < n {
+        let a = std.f32.abs(v[i])
+        if a > max_abs { max_abs = a }
+        i += 1
+    }
+    Quantizer.from_max_abs(max_abs)
+}
+
+priv fn round_clamp_i8(x: f32) -> i8 {
+    let c = std.f32.clamp(x, -127.0, 127.0)
+    let r = if c >= 0.0 { c + 0.5 } else { c - 0.5 }
+    r.to_i32().to_i8()
+}
+
+/// Quantize `v` into `out` without heap allocation when `out` has capacity `>= v.len()`.
+pub fn Quantizer.encode_into(q: Quantizer, v: [f32], mut out: Vec<i8>) {
+    out.clear()
+    let inv = q.inv_scale
+    let n = v.len()
+    if inv == 0.0 {
+        for _i in 0..n { out.push(0) }
+        return
+    }
+    for i in 0..n {
+        out.push(round_clamp_i8(v[i] * inv))
+    }
+}
+
+/// Quantize `v` into a newly allocated `Vec<i8>`.
+pub fn Quantizer.encode(q: Quantizer, v: [f32]) -> Vec<i8> {
+    let out: Vec<i8> = Vec.with_capacity(v.len())
+    q.encode_into(v, mut out)
+    out
+}
+
+/// Dequantize an SQ8 `i8` slice back to approximate `f32` values.
+pub fn Quantizer.decode(q: Quantizer, v: [i8]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(v.len())
+    let s = q.scale
+    for i in 0..v.len() {
+        out.push(v[i].to_f32() * s)
+    }
+    out
+}
+
+/// Fit a symmetric SQ8 `Quantizer` to `v` and return `(quantizer, quantized_vec)`.
+pub fn quantize_sq8(v: [f32]) -> (Quantizer, Vec<i8>) {
+    let q = Quantizer.from_slice(v)
+    let enc = q.encode(v)
+    (q, move enc)
+}
+
+/// Fit a symmetric SQ8 `Quantizer` to `v` and write quantized values into `out` (zero-alloc if pre-sized).
+pub fn quantize_sq8_into(v: [f32], mut out: Vec<i8>) -> Quantizer {
+    let q = Quantizer.from_slice(v)
+    q.encode_into(v, mut out)
+    q
+}
+
+// ============================================================================
+// Pure-Blood HNSW Approximate Nearest-Neighbor Index (Flat Arena Storage)
 // ============================================================================
 
 /// Distance metric used by an `Index`.
@@ -293,7 +510,72 @@ pub struct Hit {
     pub distance: f64
 }
 
+/// Reusable scratch buffers for zero-allocation HNSW search.
+///
+/// Uses a generation-stamped `visited` array for O(1) reset between queries (no `memset`).
+pub struct SearchWorkspace {
+    priv visited: Vec<u32> = []
+    priv gen: u32 = 0
+    priv candidates: Vec<(u64, f64)> = []
+    priv results: Vec<(u64, f64)> = []
+    priv q_query: Vec<i8> = []
+}
+
+/// Create a `SearchWorkspace` pre-sized for `num_nodes` vectors and `ef_search` beam width.
+pub fn SearchWorkspace.new(num_nodes: u64, ef_search: u64) -> SearchWorkspace {
+    let eff_ef = std.num.max(ef_search, 1)
+    let visited: Vec<u32> = Vec.with_capacity(num_nodes)
+    for _i in 0..num_nodes { visited.push(0) }
+    let cand_cap = std.num.min(
+        std.num.max(num_nodes, 16),
+        std.num.max(eff_ef * 8, 256),
+    )
+    SearchWorkspace {
+        visited
+        gen: 0
+        candidates: Vec.with_capacity(cand_cap)
+        results: Vec.with_capacity(eff_ef + 2)
+        q_query: []
+    }
+}
+
+priv fn workspace_with_dim(num_nodes: u64, ef_search: u64, dim: u64) -> SearchWorkspace {
+    let ws = SearchWorkspace.new(num_nodes, ef_search)
+    ws.q_query = Vec.with_capacity(dim)
+    ws
+}
+
+@cold
+priv fn workspace_grow_visited(mut ws: SearchWorkspace, num_nodes: u64) {
+    let missing = num_nodes - ws.visited.len()
+    for _i in 0..missing { ws.visited.push(0) }
+}
+
+@cold
+priv fn workspace_wrap_gen(mut ws: SearchWorkspace) -> u32 {
+    for elem in mut ws.visited { elem = 0 }
+    ws.gen = 1
+    1
+}
+
+@inline
+priv fn workspace_begin_search(mut ws: SearchWorkspace, num_nodes: u64) -> u32 {
+    if ws.visited.len() < num_nodes {
+        workspace_grow_visited(mut ws, num_nodes)
+    }
+    ws.candidates.clear()
+    ws.results.clear()
+    if ws.gen == 0xFFFF_FFFF {
+        return workspace_wrap_gen(mut ws)
+    }
+    ws.gen += 1
+    ws.gen
+}
+
 /// Pure-Blood Hierarchical Navigable Small World (HNSW) ANN graph index.
+///
+/// Stores vectors, layer-0 adjacency slots, and upper-layer adjacency slots in flat contiguous
+/// `Vec` arenas to avoid pointer chasing.
 pub struct Index {
     pub config: Config
     pub entry_point: Option<u64> = .None
@@ -301,12 +583,24 @@ pub struct Index {
     pub doc_ids: Vec<u64> = []
     pub vectors: Vec<f32> = []
     pub levels: Vec<u64> = []
-    pub adj: Vec<Vec<Vec<u64>>> = []
+    priv l0_stride: u64 = 0
+    priv upper_stride: u64 = 0
+    priv l0_neighbors: Vec<u32> = []
+    priv l0_lens: Vec<u32> = []
+    priv upper_base: Vec<u32> = []
+    priv upper_neighbors: Vec<u32> = []
+    priv upper_lens: Vec<u32> = []
+    priv inv_norms: Vec<f64> = []
 }
 
 /// Create an empty `Index` with the given configuration.
 pub fn Index.new(config: Config) -> Index {
-    Index { config }
+    let eff_m = std.num.max(config.m, 2)
+    Index {
+        config
+        l0_stride: eff_m * 2
+        upper_stride: eff_m
+    }
 }
 
 /// Number of indexed vectors currently stored in `idx`.
@@ -319,18 +613,71 @@ pub fn Index.is_empty(idx: Index) -> bool {
     idx.doc_ids.is_empty()
 }
 
-priv fn dist_query_node(idx: Index, query: [f32], node_idx: u64) -> f64 {
-    let dim = idx.config.dim
-    let start = node_idx * dim
-    distance(idx.config.metric, query, idx.vectors.view_of()[start..(start + dim)])
+/// Create a `SearchWorkspace` pre-sized for `idx` and `ef_search`.
+pub fn Index.workspace(idx: Index, ef_search: u64) -> SearchWorkspace {
+    SearchWorkspace.new(idx.doc_ids.len(), ef_search)
 }
 
-priv fn dist_nodes(idx: Index, a: u64, b: u64) -> f64 {
+priv fn compute_inv_norm(v: [f32]) -> f64 {
+    let nsq = inner_product(v, v)
+    if nsq <= 0.0 { return 0.0 }
+    1.0 / std.f64.sqrt(nsq)
+}
+
+/// Fast internal search distance (uses `l2_sq` for `.L2` and cached inverse norms for `.Cosine`).
+@inline
+priv fn dist_query_node_fast(
+    metric: Metric,
+    dim: u64,
+    vecs: [f32],
+    inv_norms: [f64],
+    query: [f32],
+    q_inv_norm: f64,
+    node_idx: u64,
+) -> f64 {
+    let start = node_idx * dim
+    let nb_vec = vecs[start..(start + dim)]
+    match metric {
+        .Cosine => {
+            let dot = inner_product(query, nb_vec)
+            let prod = q_inv_norm * inv_norms[node_idx]
+            if prod == 0.0 { return 1.0 }
+            1.0 - std.f64.clamp(dot * prod, -1.0, 1.0)
+        }
+        .L2 => l2_sq(query, nb_vec)
+        .InnerProduct => -inner_product(query, nb_vec)
+    }
+}
+
+/// Fast internal node-to-node distance (monotonic with exact distance for heuristic pruning).
+priv fn dist_nodes_fast(idx: Index, a: u64, b: u64) -> f64 {
     let dim = idx.config.dim
     let sa = a * dim
     let sb = b * dim
-    let v = idx.vectors.view_of()
-    distance(idx.config.metric, v[sa..(sa + dim)], v[sb..(sb + dim)])
+    let vecs = idx.vectors.view_of()
+    let va = vecs[sa..(sa + dim)]
+    let vb = vecs[sb..(sb + dim)]
+    match idx.config.metric {
+        .Cosine => {
+            let dot = inner_product(va, vb)
+            let prod = idx.inv_norms[a] * idx.inv_norms[b]
+            if prod == 0.0 { return 1.0 }
+            1.0 - std.f64.clamp(dot * prod, -1.0, 1.0)
+        }
+        .L2 => l2_sq(va, vb)
+        .InnerProduct => -inner_product(va, vb)
+    }
+}
+
+priv fn finalize_distance(metric: Metric, raw_dist: f64) -> f64 {
+    match metric {
+        .L2 => {
+            if raw_dist <= 0.0 { return 0.0 }
+            std.f64.sqrt(raw_dist)
+        }
+        .Cosine => raw_dist
+        .InnerProduct => raw_dist
+    }
 }
 
 @overflow(wrap)
@@ -447,16 +794,105 @@ priv fn max_heap_pop(mut heap: Vec<(u64, f64)>) -> Option<(u64, f64)> {
     .Some(top)
 }
 
-priv fn greedy_search_layer(idx: Index, query: [f32], start: u64, level: u64) -> u64 {
+/// In-place, zero-allocation heapsort of a valid max-heap into ascending order (closest first).
+@inline(never)
+priv fn sort_max_heap_asc(mut heap: Vec<(u64, f64)>) {
+    let end = heap.len()
+    while end > 1 {
+        end -= 1
+        let tmp = heap[0]
+        heap[0] = heap[end]
+        heap[end] = tmp
+        let i: u64 = 0
+        loop {
+            let l = 2 * i + 1
+            let r = 2 * i + 2
+            let best = i
+            if l < end && cmp_cand(heap[l], heap[best]) is .Greater { best = l }
+            if r < end && cmp_cand(heap[r], heap[best]) is .Greater { best = r }
+            if best == i { break }
+            let t = heap[i]
+            heap[i] = heap[best]
+            heap[best] = t
+            i = best
+        }
+    }
+}
+
+/// In-place, zero-allocation heapsort of `xs[0..count]` into ascending order.
+@inline(never)
+priv fn sort_cand_prefix_asc(mut xs: Vec<(u64, f64)>, count: u64) {
+    if count < 2 { return }
+    // Build max-heap on xs[0..count]
+    let start = count / 2
+    while start > 0 {
+        start -= 1
+        let i = start
+        loop {
+            let l = 2 * i + 1
+            let r = 2 * i + 2
+            let best = i
+            if l < count && cmp_cand(xs[l], xs[best]) is .Greater { best = l }
+            if r < count && cmp_cand(xs[r], xs[best]) is .Greater { best = r }
+            if best == i { break }
+            let t = xs[i]
+            xs[i] = xs[best]
+            xs[best] = t
+            i = best
+        }
+    }
+    // Extract max to end
+    let end = count
+    while end > 1 {
+        end -= 1
+        let tmp = xs[0]
+        xs[0] = xs[end]
+        xs[end] = tmp
+        let i: u64 = 0
+        loop {
+            let l = 2 * i + 1
+            let r = 2 * i + 2
+            let best = i
+            if l < end && cmp_cand(xs[l], xs[best]) is .Greater { best = l }
+            if r < end && cmp_cand(xs[r], xs[best]) is .Greater { best = r }
+            if best == i { break }
+            let t = xs[i]
+            xs[i] = xs[best]
+            xs[best] = t
+            i = best
+        }
+    }
+}
+
+priv fn greedy_search_upper(
+    idx: Index,
+    query: [f32],
+    q_inv_norm: f64,
+    start: u64,
+    level: u64,
+) -> u64 {
+    let metric = idx.config.metric
+    let dim = idx.config.dim
+    let vecs = idx.vectors.view_of()
+    let inv_norms = idx.inv_norms.view_of()
+    let levels = idx.levels.view_of()
+    let u_base = idx.upper_base.view_of()
+    let u_lens = idx.upper_lens.view_of()
+    let u_nbs = idx.upper_neighbors.view_of()
+    let u_stride = idx.upper_stride
+
     let curr = start
-    let curr_dist = dist_query_node(idx, query, curr)
+    let curr_dist = dist_query_node_fast(metric, dim, vecs, inv_norms, query, q_inv_norm, curr)
     loop {
         let improved = false
-        if level < idx.adj[curr].len() {
-            let nbs = idx.adj[curr][level].view_of()
-            for i in 0..nbs.len() {
-                let nb = nbs[i]
-                let d = dist_query_node(idx, query, nb)
+        if level <= levels[curr] {
+            let slot = u_base[curr].to_u64() + (level - 1)
+            let base = slot * u_stride
+            let deg = u_lens[slot].to_u64()
+            let end = base + deg
+            for j in base..end {
+                let nb = u_nbs[j].to_u64()
+                let d = dist_query_node_fast(metric, dim, vecs, inv_norms, query, q_inv_norm, nb)
                 if d < curr_dist {
                     curr = nb
                     curr_dist = d
@@ -469,52 +905,118 @@ priv fn greedy_search_layer(idx: Index, query: [f32], start: u64, level: u64) ->
     curr
 }
 
-priv fn search_layer(
+/// Zero-allocation beam search on layer 0 using flat contiguous neighbor slots and `SearchWorkspace`.
+priv fn search_layer_l0_with(
     idx: Index,
     query: [f32],
+    q_inv_norm: f64,
+    entry: u64,
+    ef: u64,
+    mut ws: SearchWorkspace,
+) {
+    let n = idx.doc_ids.len()
+    let eff_ef = std.num.max(ef, 1)
+    let gen = workspace_begin_search(mut ws, n)
+
+    let metric = idx.config.metric
+    let dim = idx.config.dim
+    let vecs = idx.vectors.view_of()
+    let inv_norms = idx.inv_norms.view_of()
+    let l0_stride = idx.l0_stride
+    let l0_lens = idx.l0_lens.view_of()
+    let l0_nbs = idx.l0_neighbors.view_of()
+
+    let d0 = dist_query_node_fast(metric, dim, vecs, inv_norms, query, q_inv_norm, entry)
+    ws.visited[entry] = gen
+    min_heap_push(mut ws.candidates, (entry, d0))
+    max_heap_push(mut ws.results, (entry, d0))
+
+    while min_heap_pop(mut ws.candidates) is .Some((c_node, c_dist)) {
+        let f_dist = ws.results[0].1
+        if c_dist > f_dist && ws.results.len() >= eff_ef {
+            break
+        }
+        let base = c_node * l0_stride
+        let deg = l0_lens[c_node].to_u64()
+        let nbs = l0_nbs[base..(base + deg)]
+        for j in 0..nbs.len() {
+            let nb = nbs[j].to_u64()
+            if ws.visited[nb] == gen { continue }
+            ws.visited[nb] = gen
+            let d = dist_query_node_fast(metric, dim, vecs, inv_norms, query, q_inv_norm, nb)
+            let worst = ws.results[0].1
+            if ws.results.len() < eff_ef || d < worst {
+                min_heap_push(mut ws.candidates, (nb, d))
+                max_heap_push(mut ws.results, (nb, d))
+                if ws.results.len() > eff_ef {
+                    let _ = max_heap_pop(mut ws.results)
+                }
+            }
+        }
+    }
+    sort_max_heap_asc(mut ws.results)
+}
+
+/// Beam search on upper layer `level >= 1` reusing `SearchWorkspace`.
+priv fn search_layer_upper_with(
+    idx: Index,
+    query: [f32],
+    q_inv_norm: f64,
     entry: u64,
     ef: u64,
     level: u64,
-) -> Vec<(u64, f64)> {
+    mut ws: SearchWorkspace,
+) {
     let n = idx.doc_ids.len()
     let eff_ef = std.num.max(ef, 1)
-    let visited: Vec<bool> = Vec.with_capacity(n)
-    for _i in 0..n { visited.push(false) }
+    let gen = workspace_begin_search(mut ws, n)
 
-    let candidates: Vec<(u64, f64)> = []
-    let results: Vec<(u64, f64)> = []
-    let d0 = dist_query_node(idx, query, entry)
-    visited[entry] = true
-    min_heap_push(mut candidates, (entry, d0))
-    max_heap_push(mut results, (entry, d0))
+    let metric = idx.config.metric
+    let dim = idx.config.dim
+    let vecs = idx.vectors.view_of()
+    let inv_norms = idx.inv_norms.view_of()
+    let levels = idx.levels.view_of()
+    let u_base = idx.upper_base.view_of()
+    let u_lens = idx.upper_lens.view_of()
+    let u_nbs = idx.upper_neighbors.view_of()
+    let u_stride = idx.upper_stride
 
-    while min_heap_pop(mut candidates) is .Some((c_node, c_dist)) {
-        let f_dist = results[0].1
-        if c_dist > f_dist && results.len() >= eff_ef {
+    let d0 = dist_query_node_fast(metric, dim, vecs, inv_norms, query, q_inv_norm, entry)
+    ws.visited[entry] = gen
+    min_heap_push(mut ws.candidates, (entry, d0))
+    max_heap_push(mut ws.results, (entry, d0))
+
+    while min_heap_pop(mut ws.candidates) is .Some((c_node, c_dist)) {
+        let f_dist = ws.results[0].1
+        if c_dist > f_dist && ws.results.len() >= eff_ef {
             break
         }
-        if level < idx.adj[c_node].len() {
-            let nbs = idx.adj[c_node][level].view_of()
-            for i in 0..nbs.len() {
-                let nb = nbs[i]
-                if visited[nb] { continue }
-                visited[nb] = true
-                let d = dist_query_node(idx, query, nb)
-                let worst = results[0].1
-                if results.len() < eff_ef || d < worst {
-                    min_heap_push(mut candidates, (nb, d))
-                    max_heap_push(mut results, (nb, d))
-                    if results.len() > eff_ef {
-                        let _ = max_heap_pop(mut results)
+        if level <= levels[c_node] {
+            let slot = u_base[c_node].to_u64() + (level - 1)
+            let base = slot * u_stride
+            let deg = u_lens[slot].to_u64()
+            let end = base + deg
+            for j in base..end {
+                let nb = u_nbs[j].to_u64()
+                if ws.visited[nb] == gen { continue }
+                ws.visited[nb] = gen
+                let d = dist_query_node_fast(metric, dim, vecs, inv_norms, query, q_inv_norm, nb)
+                let worst = ws.results[0].1
+                if ws.results.len() < eff_ef || d < worst {
+                    min_heap_push(mut ws.candidates, (nb, d))
+                    max_heap_push(mut ws.results, (nb, d))
+                    if ws.results.len() > eff_ef {
+                        let _ = max_heap_pop(mut ws.results)
                     }
                 }
             }
         }
     }
-    results.sort_by { a, b => cmp_cand(a, b) }
-    results
+    sort_max_heap_asc(mut ws.results)
 }
 
+/// Malkov & Yashunin (2018) Algorithm 4 heuristic neighbor selection with pruned-edge recovery
+/// (`keep_pruned_connections = true`).
 priv fn select_neighbors_heuristic(
     idx: Index,
     candidates: [(u64, f64)],
@@ -528,7 +1030,7 @@ priv fn select_neighbors_heuristic(
         let (cand_id, cand_dist) = candidates[i]
         if cand_id == exclude_node { continue }
         let good = for j in 0..selected.len() {
-            if dist_nodes(idx, cand_id, selected[j]) < cand_dist {
+            if dist_nodes_fast(idx, cand_id, selected[j]) < cand_dist {
                 break false
             }
         } else {
@@ -548,22 +1050,120 @@ priv fn select_neighbors_heuristic(
     selected
 }
 
+priv fn set_node_neighbors(mut idx: Index, node: u64, level: u64, neighbors: [u64]) {
+    let deg = neighbors.len()
+    if level == 0 {
+        let base = node * idx.l0_stride
+        for i in 0..deg {
+            idx.l0_neighbors[base + i] = neighbors[i].to_u32()
+        }
+        idx.l0_lens[node] = deg.to_u32()
+    } else {
+        let slot = idx.upper_base[node].to_u64() + (level - 1)
+        let base = slot * idx.upper_stride
+        for i in 0..deg {
+            idx.upper_neighbors[base + i] = neighbors[i].to_u32()
+        }
+        idx.upper_lens[slot] = deg.to_u32()
+    }
+}
+
+priv fn connect_neighbor_bidir(
+    mut idx: Index,
+    nb: u64,
+    new_node: u64,
+    level: u64,
+    max_m: u64,
+) {
+    if level > idx.levels[nb] { return }
+    let base: u64 = 0
+    let deg: u64 = 0
+    let slot: u64 = 0
+    if level == 0 {
+        base = nb * idx.l0_stride
+        deg = idx.l0_lens[nb].to_u64()
+        for j in 0..deg {
+            if idx.l0_neighbors[base + j].to_u64() == new_node { return }
+        }
+        if deg < max_m {
+            idx.l0_neighbors[base + deg] = new_node.to_u32()
+            idx.l0_lens[nb] = (deg + 1).to_u32()
+            return
+        }
+        let scored: Vec<(u64, f64)> = Vec.with_capacity(deg + 1)
+        for j in 0..deg {
+            let other = idx.l0_neighbors[base + j].to_u64()
+            scored.push((other, dist_nodes_fast(idx, nb, other)))
+        }
+        scored.push((new_node, dist_nodes_fast(idx, nb, new_node)))
+        sort_cand_prefix_asc(mut scored, scored.len())
+        let pruned = select_neighbors_heuristic(idx, scored.view_of(), max_m, nb)
+        set_node_neighbors(mut idx, nb, 0, pruned.view_of())
+    } else {
+        slot = idx.upper_base[nb].to_u64() + (level - 1)
+        base = slot * idx.upper_stride
+        deg = idx.upper_lens[slot].to_u64()
+        for j in 0..deg {
+            if idx.upper_neighbors[base + j].to_u64() == new_node { return }
+        }
+        if deg < max_m {
+            idx.upper_neighbors[base + deg] = new_node.to_u32()
+            idx.upper_lens[slot] = (deg + 1).to_u32()
+            return
+        }
+        let scored: Vec<(u64, f64)> = Vec.with_capacity(deg + 1)
+        for j in 0..deg {
+            let other = idx.upper_neighbors[base + j].to_u64()
+            scored.push((other, dist_nodes_fast(idx, nb, other)))
+        }
+        scored.push((new_node, dist_nodes_fast(idx, nb, new_node)))
+        sort_cand_prefix_asc(mut scored, scored.len())
+        let pruned = select_neighbors_heuristic(idx, scored.view_of(), max_m, nb)
+        set_node_neighbors(mut idx, nb, level, pruned.view_of())
+    }
+}
+
 /// Insert a document vector into the HNSW graph index.
 pub fn Index.insert(mut idx: Index, doc_id: u64, vec: [f32]) fails { Error } {
     if vec.len() != idx.config.dim {
         fail .DimensionMismatch { expected: idx.config.dim, got: vec.len() }
     }
-    let node_idx = idx.doc_ids.len()
     let m = std.num.max(idx.config.m, 2)
+    if idx.l0_stride == 0 {
+        idx.l0_stride = m * 2
+        idx.upper_stride = m
+    }
+    let node_idx = idx.doc_ids.len()
     let ef_c = std.num.max(idx.config.ef_construction, 1)
     let level = select_node_level(node_idx, m)
 
     idx.doc_ids.push(doc_id)
     for i in 0..vec.len() { idx.vectors.push(vec[i]) }
     idx.levels.push(level)
-    let layers: Vec<Vec<u64>> = Vec.with_capacity(level + 1)
-    for _l in 0..(level + 1) { layers.push([]) }
-    idx.adj.push(move layers)
+    let q_inv_norm: f64 = if idx.config.metric is .Cosine {
+        let inv = compute_inv_norm(vec)
+        idx.inv_norms.push(inv)
+        inv
+    } else {
+        idx.inv_norms.push(0.0)
+        0.0
+    }
+
+    // Reserve flat layer-0 neighbor slot
+    idx.l0_lens.push(0)
+    for _s in 0..idx.l0_stride { idx.l0_neighbors.push(0) }
+
+    // Reserve flat upper-layer neighbor slots if level >= 1
+    if level >= 1 {
+        let base_slot = idx.upper_lens.len()
+        idx.upper_base.push(base_slot.to_u32())
+        for _l in 0..level {
+            idx.upper_lens.push(0)
+            for _s in 0..idx.upper_stride { idx.upper_neighbors.push(0) }
+        }
+    } else {
+        idx.upper_base.push(0)
+    }
 
     let .Some(ep_init) = idx.entry_point else {
         idx.entry_point = .Some(node_idx)
@@ -576,43 +1176,33 @@ pub fn Index.insert(mut idx: Index, doc_id: u64, vec: [f32]) fails { Error } {
     if curr_max > level {
         let lc = curr_max
         while lc > level {
-            ep = greedy_search_layer(idx, vec, ep, lc)
+            ep = greedy_search_upper(idx, vec, q_inv_norm, ep, lc)
             lc -= 1
         }
     }
 
+    let ws = SearchWorkspace.new(idx.doc_ids.len(), ef_c)
     let top_connect = std.num.min(level, curr_max)
     let lc = top_connect
     loop {
-        let cands = search_layer(idx, vec, ep, ef_c, lc)
-        let max_m = if lc == 0 { m * 2 } else { m }
-        let neighbors = select_neighbors_heuristic(idx, cands.view_of(), max_m, node_idx)
+        if lc == 0 {
+            search_layer_l0_with(idx, vec, q_inv_norm, ep, ef_c, mut ws)
+        } else {
+            search_layer_upper_with(idx, vec, q_inv_norm, ep, ef_c, lc, mut ws)
+        }
+        let max_m = if lc == 0 { idx.l0_stride } else { idx.upper_stride }
+        let neighbors = select_neighbors_heuristic(idx, ws.results.view_of(), max_m, node_idx)
 
         // Connect new node -> neighbors
-        idx.adj[node_idx][lc] = neighbors.clone()
+        set_node_neighbors(mut idx, node_idx, lc, neighbors.view_of())
 
         // Connect neighbors -> new node and prune if over degree limit
         for ni in 0..neighbors.len() {
-            let nb = neighbors[ni]
-            if lc >= idx.adj[nb].len() { continue }
-            if !idx.adj[nb][lc].contains(node_idx) {
-                idx.adj[nb][lc].push(node_idx)
-            }
-            if idx.adj[nb][lc].len() > max_m {
-                let nb_list = idx.adj[nb][lc].clone()
-                let scored: Vec<(u64, f64)> = Vec.with_capacity(nb_list.len())
-                for j in 0..nb_list.len() {
-                    let other = nb_list[j]
-                    scored.push((other, dist_nodes(idx, nb, other)))
-                }
-                scored.sort_by { a, b => cmp_cand(a, b) }
-                let pruned = select_neighbors_heuristic(idx, scored.view_of(), max_m, nb)
-                idx.adj[nb][lc] = move pruned
-            }
+            connect_neighbor_bidir(mut idx, neighbors[ni], node_idx, lc, max_m)
         }
 
-        if !cands.is_empty() {
-            ep = cands[0].0
+        if !ws.results.is_empty() {
+            ep = ws.results[0].0
         }
         if lc == 0 { break }
         lc -= 1
@@ -624,35 +1214,429 @@ pub fn Index.insert(mut idx: Index, doc_id: u64, vec: [f32]) fails { Error } {
     }
 }
 
+/// Zero-allocation search into `out` reusing `ws`.
+///
+/// Clears `out` and writes up to `k` closest `Hit`s sorted closest first.
+/// When `ws` is pre-sized via `idx.workspace(ef_search)` and `out` has capacity `>= k`,
+/// steady-state queries perform zero heap allocations.
+pub fn Index.search_with(
+    idx: Index,
+    query: [f32],
+    k: u64,
+    ef_search: u64,
+    mut ws: SearchWorkspace,
+    mut out: Vec<Hit>,
+) {
+    out.clear()
+    if k == 0 || idx.doc_ids.is_empty() || query.len() != idx.config.dim {
+        return
+    }
+    let .Some(ep_init) = idx.entry_point else { return }
+    let q_inv_norm: f64 = if idx.config.metric is .Cosine {
+        compute_inv_norm(query)
+    } else {
+        0.0
+    }
+    let ep = ep_init
+    if idx.max_level > 0 {
+        let lc = idx.max_level
+        while lc > 0 {
+            ep = greedy_search_upper(idx, query, q_inv_norm, ep, lc)
+            lc -= 1
+        }
+    }
+    let ef = std.num.max(ef_search, k)
+    search_layer_l0_with(idx, query, q_inv_norm, ep, ef, mut ws)
+    let take = std.num.min(k, ws.results.len())
+    let metric = idx.config.metric
+    for i in 0..take {
+        let (nid, raw_dist) = ws.results[i]
+        out.push(Hit {
+            doc_id: idx.doc_ids[nid]
+            distance: finalize_distance(metric, raw_dist)
+        })
+    }
+}
+
 /// Search `idx` for the `k` approximate nearest neighbors of `query`, sorted closest first,
 /// overriding the configured `ef_search` beam width for this query.
 pub fn Index.search_with_ef(idx: Index, query: [f32], k: u64, ef_search: u64) -> Vec<Hit> {
     if k == 0 || idx.doc_ids.is_empty() || query.len() != idx.config.dim {
         return []
     }
-    let .Some(ep_init) = idx.entry_point else { return [] }
-    let ep = ep_init
-    if idx.max_level > 0 {
-        let lc = idx.max_level
-        while lc > 0 {
-            ep = greedy_search_layer(idx, query, ep, lc)
-            lc -= 1
-        }
-    }
     let ef = std.num.max(ef_search, k)
-    let cands = search_layer(idx, query, ep, ef, 0)
-    let take = std.num.min(k, cands.len())
-    let hits: Vec<Hit> = Vec.with_capacity(take)
-    for i in 0..take {
-        let (nid, dist) = cands[i]
-        hits.push(Hit { doc_id: idx.doc_ids[nid], distance: dist })
-    }
+    let ws = idx.workspace(ef)
+    let hits: Vec<Hit> = Vec.with_capacity(k)
+    idx.search_with(query, k, ef_search, mut ws, mut hits)
     hits
 }
 
 /// Search `idx` for the `k` approximate nearest neighbors of `query`, sorted closest first.
 pub fn Index.search(idx: Index, query: [f32], k: u64) -> Vec<Hit> {
     idx.search_with_ef(query, k, idx.config.ef_search)
+}
+
+/// Search `idx` in parallel for a batch of query vectors using `std.tasks.par_map_dynamic`,
+/// overriding the configured `ef_search` beam width.
+pub fn Index.search_batch_with_ef(
+    idx: Index,
+    queries: [Vec<f32>],
+    k: u64,
+    ef_search: u64,
+) -> Vec<Vec<Hit>> needs { std.tasks.Tasks } {
+    let total = queries.len()
+    if total == 0 { return [] }
+    let ef = std.num.max(ef_search, k)
+    let width = std.tasks.Tasks.width()
+    if total <= 4 || width <= 1 {
+        let ws = idx.workspace(ef)
+        let out: Vec<Vec<Hit>> = Vec.with_capacity(total)
+        for i in 0..total {
+            let hits: Vec<Hit> = Vec.with_capacity(k)
+            idx.search_with(queries[i].view_of(), k, ef_search, mut ws, mut hits)
+            out.push(move hits)
+        }
+        return out
+    }
+    let tile_size = std.num.max(1, std.num.min(8, total / std.num.max(width * 2, 1)))
+    let num_tiles = (total + tile_size - 1) / tile_size
+    let tile_starts: Vec<u64> = Vec.with_capacity(num_tiles)
+    let start: u64 = 0
+    while start < total {
+        tile_starts.push(start)
+        start += tile_size
+    }
+    let tile_results = std.tasks.par_map_dynamic(tile_starts.view_of(), 1) { s =>
+        let end = std.num.min(s + tile_size, total)
+        let ws = idx.workspace(ef)
+        let chunk_out: Vec<Vec<Hit>> = Vec.with_capacity(end - s)
+        for qi in s..end {
+            let hits: Vec<Hit> = Vec.with_capacity(k)
+            idx.search_with(queries[qi].view_of(), k, ef_search, mut ws, mut hits)
+            chunk_out.push(move hits)
+        }
+        chunk_out
+    }
+    let out: Vec<Vec<Hit>> = Vec.with_capacity(total)
+    for ti in 0..tile_results.len() {
+        let chunk_len = tile_results[ti].len()
+        for ci in 0..chunk_len {
+            let empty: Vec<Hit> = []
+            let moved = std.mem.replace(mut tile_results[ti][ci], move empty)
+            out.push(move moved)
+        }
+    }
+    out
+}
+
+/// Search `idx` in parallel for a batch of query vectors using `std.tasks.par_map_dynamic`.
+pub fn Index.search_batch(idx: Index, queries: [Vec<f32>], k: u64) -> Vec<Vec<Hit>> needs { std.tasks.Tasks } {
+    idx.search_batch_with_ef(queries, k, idx.config.ef_search)
+}
+
+// ============================================================================
+// SQ8-Accelerated HNSW Index (`i8x16.sdot` Traversal + Exact `f32` Rescoring)
+// ============================================================================
+
+/// HNSW index pairing the flat `f32` `Index` with contiguous symmetric SQ8 (`i8`) vectors.
+///
+/// Traverses the HNSW graph using `std.simd.i8x16.sdot` over 4x smaller `i8` vectors and
+/// optionally rescores the top candidates with exact `f32` distances.
+pub struct Sq8Index {
+    pub index: Index
+    priv q_vectors: Vec<i8> = []
+    priv q_scales: Vec<f32> = []
+    priv q_norm_sq: Vec<f64> = []
+    priv q_inv_norms: Vec<f64> = []
+}
+
+priv fn sq8_append_vec(mut sq8: Sq8Index, v: [f32]) {
+    let q = Quantizer.from_slice(v)
+    let enc = q.encode(v)
+    let dot_self = sdot_i8(enc.view_of(), enc.view_of()).to_f64()
+    let q_inv = if dot_self > 0.0 { 1.0 / std.f64.sqrt(dot_self) } else { 0.0 }
+    for i in 0..enc.len() { sq8.q_vectors.push(enc[i]) }
+    sq8.q_scales.push(q.scale)
+    sq8.q_norm_sq.push(inner_product(v, v))
+    sq8.q_inv_norms.push(q_inv)
+}
+
+/// Create an empty `Sq8Index` with the given configuration.
+pub fn Sq8Index.new(config: Config) -> Sq8Index {
+    Sq8Index { index: Index.new(config) }
+}
+
+/// Wrap an existing `Index` with contiguous SQ8 quantized vectors for accelerated search.
+pub fn Sq8Index.from_index(move idx: Index) -> Sq8Index {
+    let n = idx.doc_ids.len()
+    let dim = idx.config.dim
+    let sq8 = Sq8Index {
+        index: move idx
+        q_vectors: Vec.with_capacity(n * dim)
+        q_scales: Vec.with_capacity(n)
+        q_norm_sq: Vec.with_capacity(n)
+        q_inv_norms: Vec.with_capacity(n)
+    }
+    for i in 0..n {
+        let start = i * dim
+        let v = sq8.index.vectors.view_of()[start..(start + dim)]
+        let q = Quantizer.from_slice(v)
+        let enc = q.encode(v)
+        let dot_self = sdot_i8(enc.view_of(), enc.view_of()).to_f64()
+        let q_inv = if dot_self > 0.0 { 1.0 / std.f64.sqrt(dot_self) } else { 0.0 }
+        for j in 0..dim { sq8.q_vectors.push(enc[j]) }
+        sq8.q_scales.push(q.scale)
+        sq8.q_norm_sq.push(inner_product(v, v))
+        sq8.q_inv_norms.push(q_inv)
+    }
+    sq8
+}
+
+/// Unwrap `sq8` back into its underlying `Index`.
+pub fn Sq8Index.into_index(move sq8: Sq8Index) -> Index {
+    sq8.index
+}
+
+/// Number of indexed vectors stored in `sq8`.
+pub fn Sq8Index.len(sq8: Sq8Index) -> u64 {
+    sq8.index.len()
+}
+
+/// `true` if `sq8` contains no indexed vectors.
+pub fn Sq8Index.is_empty(sq8: Sq8Index) -> bool {
+    sq8.index.is_empty()
+}
+
+/// Insert a document vector into `sq8` (indexes in `f32` graph and appends SQ8 code).
+pub fn Sq8Index.insert(mut sq8: Sq8Index, doc_id: u64, vec: [f32]) fails { Error } {
+    sq8.index.insert(doc_id, vec)?
+    sq8_append_vec(mut sq8, vec)
+}
+
+/// Create a `SearchWorkspace` pre-sized for zero-allocation `Sq8Index.search_with`.
+pub fn Sq8Index.workspace(sq8: Sq8Index, ef_search: u64) -> SearchWorkspace {
+    workspace_with_dim(sq8.index.doc_ids.len(), ef_search, sq8.index.config.dim)
+}
+
+@inline
+priv fn dist_query_node_sq8(
+    metric: Metric,
+    dim: u64,
+    q_vecs: [i8],
+    q_scales: [f32],
+    q_norm_sq: [f64],
+    q_inv_norms: [f64],
+    q_query: [i8],
+    q_scale: f64,
+    q_query_norm_sq: f64,
+    q_query_inv_norm: f64,
+    node_idx: u64,
+) -> f64 {
+    let start = node_idx * dim
+    let dot_i32 = sdot_i8(q_query, q_vecs[start..(start + dim)])
+    match metric {
+        .Cosine => {
+            let prod = q_query_inv_norm * q_inv_norms[node_idx]
+            if prod == 0.0 { return 1.0 }
+            1.0 - std.f64.clamp(dot_i32.to_f64() * prod, -1.0, 1.0)
+        }
+        .InnerProduct => -(dot_i32.to_f64() * (q_scale * q_scales[node_idx].to_f64()))
+        .L2 => {
+            let approx_dot = dot_i32.to_f64() * (q_scale * q_scales[node_idx].to_f64())
+            std.f64.max(0.0, q_query_norm_sq + q_norm_sq[node_idx] - 2.0 * approx_dot)
+        }
+    }
+}
+
+priv fn greedy_search_upper_sq8(
+    sq8: Sq8Index,
+    q_query: [i8],
+    q_scale: f64,
+    q_query_norm_sq: f64,
+    q_query_inv_norm: f64,
+    start: u64,
+    level: u64,
+) -> u64 {
+    let idx = sq8.index
+    let metric = idx.config.metric
+    let dim = idx.config.dim
+    let q_vecs = sq8.q_vectors.view_of()
+    let q_scales = sq8.q_scales.view_of()
+    let q_norm_sq = sq8.q_norm_sq.view_of()
+    let q_inv_norms = sq8.q_inv_norms.view_of()
+    let levels = idx.levels.view_of()
+    let u_base = idx.upper_base.view_of()
+    let u_lens = idx.upper_lens.view_of()
+    let u_nbs = idx.upper_neighbors.view_of()
+    let u_stride = idx.upper_stride
+
+    let curr = start
+    let curr_dist = dist_query_node_sq8(
+        metric, dim, q_vecs, q_scales, q_norm_sq, q_inv_norms,
+        q_query, q_scale, q_query_norm_sq, q_query_inv_norm, curr,
+    )
+    loop {
+        let improved = false
+        if level <= levels[curr] {
+            let slot = u_base[curr].to_u64() + (level - 1)
+            let base = slot * u_stride
+            let deg = u_lens[slot].to_u64()
+            let end = base + deg
+            for j in base..end {
+                let nb = u_nbs[j].to_u64()
+                let d = dist_query_node_sq8(
+                    metric, dim, q_vecs, q_scales, q_norm_sq, q_inv_norms,
+                    q_query, q_scale, q_query_norm_sq, q_query_inv_norm, nb,
+                )
+                if d < curr_dist {
+                    curr = nb
+                    curr_dist = d
+                    improved = true
+                }
+            }
+        }
+        if !improved { break }
+    }
+    curr
+}
+
+/// Zero-allocation SQ8 graph search with optional exact `f32` rescoring of the top `rescore_k`
+/// candidates (`rescore_k == 0` returns pure SQ8 distances without rescoring).
+pub fn Sq8Index.search_with(
+    sq8: Sq8Index,
+    query: [f32],
+    k: u64,
+    ef_search: u64,
+    rescore_k: u64,
+    mut ws: SearchWorkspace,
+    mut out: Vec<Hit>,
+) {
+    out.clear()
+    let idx = sq8.index
+    if k == 0 || idx.doc_ids.is_empty() || query.len() != idx.config.dim {
+        return
+    }
+    let .Some(ep_init) = idx.entry_point else { return }
+    let metric = idx.config.metric
+    let quant = quantize_sq8_into(query, mut ws.q_query)
+    let q_scale = quant.scale.to_f64()
+    let q_query_norm_sq = inner_product(query, query)
+    let q_dot_self = sdot_i8(ws.q_query.view_of(), ws.q_query.view_of()).to_f64()
+    let q_query_inv_norm = if q_dot_self > 0.0 { 1.0 / std.f64.sqrt(q_dot_self) } else { 0.0 }
+
+    let ep = ep_init
+    if idx.max_level > 0 {
+        let lc = idx.max_level
+        while lc > 0 {
+            ep = greedy_search_upper_sq8(
+                sq8, ws.q_query.view_of(), q_scale, q_query_norm_sq, q_query_inv_norm, ep, lc,
+            )
+            lc -= 1
+        }
+    }
+    let ef = std.num.max(ef_search, std.num.max(k, rescore_k))
+    let n = idx.doc_ids.len()
+    let eff_ef = std.num.max(ef, 1)
+    let gen = workspace_begin_search(mut ws, n)
+    let dim = idx.config.dim
+    let q_vecs = sq8.q_vectors.view_of()
+    let q_scales = sq8.q_scales.view_of()
+    let q_norm_sq = sq8.q_norm_sq.view_of()
+    let q_inv_norms = sq8.q_inv_norms.view_of()
+    let l0_stride = idx.l0_stride
+    let l0_lens = idx.l0_lens.view_of()
+    let l0_nbs = idx.l0_neighbors.view_of()
+
+    let d0 = dist_query_node_sq8(
+        metric, dim, q_vecs, q_scales, q_norm_sq, q_inv_norms,
+        ws.q_query.view_of(), q_scale, q_query_norm_sq, q_query_inv_norm, ep,
+    )
+    ws.visited[ep] = gen
+    min_heap_push(mut ws.candidates, (ep, d0))
+    max_heap_push(mut ws.results, (ep, d0))
+
+    while min_heap_pop(mut ws.candidates) is .Some((c_node, c_dist)) {
+        let f_dist = ws.results[0].1
+        if c_dist > f_dist && ws.results.len() >= eff_ef {
+            break
+        }
+        let base = c_node * l0_stride
+        let deg = l0_lens[c_node].to_u64()
+        let nbs = l0_nbs[base..(base + deg)]
+        for j in 0..nbs.len() {
+            let nb = nbs[j].to_u64()
+            if ws.visited[nb] == gen { continue }
+            ws.visited[nb] = gen
+            let d = dist_query_node_sq8(
+                metric, dim, q_vecs, q_scales, q_norm_sq, q_inv_norms,
+                ws.q_query.view_of(), q_scale, q_query_norm_sq, q_query_inv_norm, nb,
+            )
+            let worst = ws.results[0].1
+            if ws.results.len() < eff_ef || d < worst {
+                min_heap_push(mut ws.candidates, (nb, d))
+                max_heap_push(mut ws.results, (nb, d))
+                if ws.results.len() > eff_ef {
+                    let _ = max_heap_pop(mut ws.results)
+                }
+            }
+        }
+    }
+    sort_max_heap_asc(mut ws.results)
+
+    if rescore_k > 0 {
+        let m_rescore = std.num.min(ws.results.len(), std.num.max(k, rescore_k))
+        let f32_inv_norm = if q_query_norm_sq > 0.0 { 1.0 / std.f64.sqrt(q_query_norm_sq) } else { 0.0 }
+        let vecs = idx.vectors.view_of()
+        let inv_norms = idx.inv_norms.view_of()
+        for i in 0..m_rescore {
+            let nid = ws.results[i].0
+            let exact_d = dist_query_node_fast(metric, dim, vecs, inv_norms, query, f32_inv_norm, nid)
+            ws.results[i] = (nid, exact_d)
+        }
+        sort_cand_prefix_asc(mut ws.results, m_rescore)
+        let take = std.num.min(k, m_rescore)
+        for i in 0..take {
+            let (nid, raw_dist) = ws.results[i]
+            out.push(Hit {
+                doc_id: idx.doc_ids[nid]
+                distance: finalize_distance(metric, raw_dist)
+            })
+        }
+    } else {
+        let take = std.num.min(k, ws.results.len())
+        for i in 0..take {
+            let (nid, raw_dist) = ws.results[i]
+            out.push(Hit {
+                doc_id: idx.doc_ids[nid]
+                distance: finalize_distance(metric, raw_dist)
+            })
+        }
+    }
+}
+
+/// Search `sq8` with explicit `ef_search` and exact `f32` rescoring of top `rescore_k` candidates.
+pub fn Sq8Index.search_with_rescore(
+    sq8: Sq8Index,
+    query: [f32],
+    k: u64,
+    ef_search: u64,
+    rescore_k: u64,
+) -> Vec<Hit> {
+    if k == 0 || sq8.index.doc_ids.is_empty() || query.len() != sq8.index.config.dim {
+        return []
+    }
+    let ef = std.num.max(ef_search, std.num.max(k, rescore_k))
+    let ws = sq8.workspace(ef)
+    let hits: Vec<Hit> = Vec.with_capacity(k)
+    sq8.search_with(query, k, ef_search, rescore_k, mut ws, mut hits)
+    hits
+}
+
+/// Search `sq8` using SQ8 graph traversal and exact `f32` rescoring of the top `max(k * 4, ef_search)` candidates.
+pub fn Sq8Index.search(sq8: Sq8Index, query: [f32], k: u64) -> Vec<Hit> {
+    let ef = sq8.index.config.ef_search
+    let rescore_k = std.num.max(k * 4, ef)
+    sq8.search_with_rescore(query, k, ef, rescore_k)
 }
 
 // ============================================================================
@@ -712,13 +1696,26 @@ pub fn Index.to_bytes(idx: Index) -> Vec<u8> {
         raw.push_u32_le(std.f32.to_bits(idx.vectors[i]))
     }
     for i in 0..n {
-        let layers = idx.adj[i].len()
+        let layers = idx.levels[i] + 1
         raw.push_u32_le(layers.to_u32())
-        for l in 0..layers {
-            let nbs = idx.adj[i][l].view_of()
-            raw.push_u32_le(nbs.len().to_u32())
-            for j in 0..nbs.len() {
-                raw.push_u64_le(nbs[j])
+        // Layer 0
+        let l0_base = i * idx.l0_stride
+        let l0_deg = idx.l0_lens[i].to_u64()
+        raw.push_u32_le(l0_deg.to_u32())
+        for j in 0..l0_deg {
+            raw.push_u64_le(idx.l0_neighbors[l0_base + j].to_u64())
+        }
+        // Upper layers 1..=levels[i]
+        if layers > 1 {
+            let base_slot = idx.upper_base[i].to_u64()
+            for l in 1..layers {
+                let slot = base_slot + (l - 1)
+                let u_base = slot * idx.upper_stride
+                let u_deg = idx.upper_lens[slot].to_u64()
+                raw.push_u32_le(u_deg.to_u32())
+                for j in 0..u_deg {
+                    raw.push_u64_le(idx.upper_neighbors[u_base + j].to_u64())
+                }
             }
         }
     }
@@ -728,6 +1725,16 @@ pub fn Index.to_bytes(idx: Index) -> Vec<u8> {
     wrapped.push_u64_le(raw.len())
     wrapped.push_bytes(payload.view_of())
     std.bytes.Bytes.into_vec(move wrapped)
+}
+
+priv fn restride_flat(old: [u32], count: u64, old_stride: u64, new_stride: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(count * new_stride)
+    for i in 0..count {
+        let base = i * old_stride
+        for j in 0..old_stride { out.push(old[base + j]) }
+        for _j in old_stride..new_stride { out.push(0) }
+    }
+    out
 }
 
 /// Deserialize a Zstd-compressed `"HNSZ"` binary payload back into an `Index`.
@@ -789,8 +1796,27 @@ pub fn Index.from_bytes(bytes: [u8]) -> Index fails { Error } {
         pos += 4
     }
 
-    let adj: Vec<Vec<Vec<u64>>> = Vec.with_capacity(n)
-    for _i in 0..n {
+    let inv_norms: Vec<f64> = Vec.with_capacity(n)
+    if metric is .Cosine {
+        let vec_view = vectors.view_of()
+        for i in 0..n {
+            let start = i * dim
+            inv_norms.push(compute_inv_norm(vec_view[start..(start + dim)]))
+        }
+    } else {
+        for _i in 0..n { inv_norms.push(0.0) }
+    }
+
+    let eff_m = std.num.max(m, 2)
+    let l0_stride = eff_m * 2
+    let upper_stride = eff_m
+    let l0_neighbors: Vec<u32> = Vec.with_capacity(n * l0_stride)
+    let l0_lens: Vec<u32> = Vec.with_capacity(n)
+    let upper_base: Vec<u32> = Vec.with_capacity(n)
+    let upper_neighbors: Vec<u32> = []
+    let upper_lens: Vec<u32> = []
+
+    for i in 0..n {
         if pos + 4 > b.len() {
             fail .InvalidIndex { message: "truncated adjacency layer count" }
         }
@@ -799,28 +1825,70 @@ pub fn Index.from_bytes(bytes: [u8]) -> Index fails { Error } {
         if layers_n > (b.len() - pos) / 4 {
             fail .InvalidIndex { message: "truncated adjacency layer list" }
         }
-        let node_layers: Vec<Vec<u64>> = Vec.with_capacity(layers_n)
-        for _l in 0..layers_n {
-            if pos + 4 > b.len() {
-                fail .InvalidIndex { message: "truncated neighbor count" }
-            }
-            let deg = read_u32_le(b, pos).to_u64()
-            pos += 4
-            if pos + deg * 8 > b.len() {
-                fail .InvalidIndex { message: "truncated neighbor list" }
-            }
-            let nbs: Vec<u64> = Vec.with_capacity(deg)
-            for _j in 0..deg {
-                let nb = read_u64_le(b, pos)
-                if nb >= n {
-                    fail .InvalidIndex { message: "neighbor index out of range" }
-                }
-                nbs.push(nb)
-                pos += 8
-            }
-            node_layers.push(move nbs)
+        if layers_n == 0 {
+            l0_lens.push(0)
+            for _s in 0..l0_stride { l0_neighbors.push(0) }
+            upper_base.push(0)
+            levels[i] = 0
+            continue
         }
-        adj.push(move node_layers)
+        levels[i] = layers_n - 1
+        // Layer 0
+        if pos + 4 > b.len() {
+            fail .InvalidIndex { message: "truncated neighbor count" }
+        }
+        let deg0 = read_u32_le(b, pos).to_u64()
+        pos += 4
+        if pos + deg0 * 8 > b.len() {
+            fail .InvalidIndex { message: "truncated neighbor list" }
+        }
+        if deg0 > l0_stride {
+            l0_neighbors = restride_flat(l0_neighbors.view_of(), i, l0_stride, deg0)
+            l0_stride = deg0
+        }
+        l0_lens.push(deg0.to_u32())
+        for _j in 0..deg0 {
+            let nb = read_u64_le(b, pos)
+            if nb >= n {
+                fail .InvalidIndex { message: "neighbor index out of range" }
+            }
+            l0_neighbors.push(nb.to_u32())
+            pos += 8
+        }
+        for _j in deg0..l0_stride { l0_neighbors.push(0) }
+
+        // Upper layers 1..layers_n
+        if layers_n > 1 {
+            let base_slot = upper_lens.len()
+            upper_base.push(base_slot.to_u32())
+            for _l in 1..layers_n {
+                if pos + 4 > b.len() {
+                    fail .InvalidIndex { message: "truncated neighbor count" }
+                }
+                let deg = read_u32_le(b, pos).to_u64()
+                pos += 4
+                if pos + deg * 8 > b.len() {
+                    fail .InvalidIndex { message: "truncated neighbor list" }
+                }
+                if deg > upper_stride {
+                    let prev_slots = upper_lens.len()
+                    upper_neighbors = restride_flat(upper_neighbors.view_of(), prev_slots, upper_stride, deg)
+                    upper_stride = deg
+                }
+                upper_lens.push(deg.to_u32())
+                for _j in 0..deg {
+                    let nb = read_u64_le(b, pos)
+                    if nb >= n {
+                        fail .InvalidIndex { message: "neighbor index out of range" }
+                    }
+                    upper_neighbors.push(nb.to_u32())
+                    pos += 8
+                }
+                for _j in deg..upper_stride { upper_neighbors.push(0) }
+            }
+        } else {
+            upper_base.push(0)
+        }
     }
 
     let entry_point: Option<u64> = if has_ep {
@@ -839,6 +1907,13 @@ pub fn Index.from_bytes(bytes: [u8]) -> Index fails { Error } {
         doc_ids
         vectors
         levels
-        adj
+        l0_stride
+        upper_stride
+        l0_neighbors
+        l0_lens
+        upper_base
+        upper_neighbors
+        upper_lens
+        inv_norms
     }
 }

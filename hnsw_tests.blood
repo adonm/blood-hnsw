@@ -134,6 +134,7 @@ test "simd distance kernels match exact scalar formulas across lane and tail siz
     assert approx_eq(negative_inner_product(a.view_of(), b.view_of()), -ref_dot, 1e-5)
     assert approx_eq(cosine_similarity(a.view_of(), b.view_of()), ref_cos, 1e-5)
     assert approx_eq(cosine_distance(a.view_of(), b.view_of()), 1.0 - ref_cos, 1e-5)
+    assert approx_eq(l2_sq(a.view_of(), b.view_of()), ref_l2 * ref_l2, 1e-4)
     assert approx_eq(l2_distance(a.view_of(), b.view_of()), ref_l2, 1e-5)
     assert approx_eq(l1_distance(a.view_of(), b.view_of()), ref_l1, 1e-5)
 
@@ -319,9 +320,9 @@ test "readme usage snippets compile and pass" {
     assert hits2.len() == 2 && hits2[0].doc_id == hits[0].doc_id
 }
 
-test "property simd f32x4 kernels agree with scalar references across all lengths" {
+test "property simd f32x8 kernels agree with scalar references across all lengths" {
     verify.property(seed: 101, trials: 300) { mut t =>
-        let dim = t.uint_span(0, 67)
+        let dim = t.uint_span(0, 135)
         let a = draw_f32_vec(mut t, dim)
         let b = draw_f32_vec(mut t, dim)
 
@@ -340,6 +341,9 @@ test "property simd f32x4 kernels agree with scalar references across all length
         if !approx_eq(cosine_distance(av, bv), 1.0 - simd_cos, 1e-12) { return false }
 
         let ref_l2 = scalar_l2_distance(av, bv)
+        let simd_l2_sq = l2_sq(av, bv)
+        let sq_tol = 1e-3 * std.f64.max(1.0, ref_l2 * ref_l2)
+        if !approx_eq(simd_l2_sq, ref_l2 * ref_l2, sq_tol) { return false }
         let simd_l2 = l2_distance(av, bv)
         let l2_tol = 1e-3 * std.f64.max(1.0, ref_l2)
         if !approx_eq(simd_l2, ref_l2, l2_tol) { return false }
@@ -557,5 +561,304 @@ test "property hnsw recall against brute-force knn across metrics" {
         }
         // High recall@5 on 64-node graph with ef_search=64
         matched * 10 >= queries * k * 9
+    }
+}
+
+priv fn scalar_sdot_i8(a: [i8], b: [i8]) -> i32 {
+    let n = std.num.min(a.len(), b.len())
+    let sum: i32 = 0
+    for i in 0..n {
+        sum = sum.wrapping_add(a[i].to_i32() * b[i].to_i32())
+    }
+    sum
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_search(
+    idx: Index,
+    query: [f32],
+    k: u64,
+    ef_search: u64,
+    mut ws: SearchWorkspace,
+    mut out: Vec<Hit>,
+) {
+    idx.search_with(query, k, ef_search, mut ws, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_sq8_search(
+    sq8: Sq8Index,
+    query: [f32],
+    k: u64,
+    ef_search: u64,
+    rescore_k: u64,
+    mut ws: SearchWorkspace,
+    mut out: Vec<Hit>,
+) {
+    sq8.search_with(query, k, ef_search, rescore_k, mut ws, mut out)
+}
+
+test "sq8 sdot_i8 and quantizer roundtrip across lengths and extremes" {
+    // Extremes: -128 * -128 = 16384 per lane across 37 lanes (32-wide + tail)
+    let a: Vec<i8> = Vec.with_capacity(37)
+    let b: Vec<i8> = Vec.with_capacity(37)
+    for i in 0..37 {
+        a.push(if i % 2 == 0 { -128 } else { 127 })
+        b.push(if i % 3 == 0 { -128 } else { 127 })
+    }
+    assert sdot_i8(a.view_of(), b.view_of()) == scalar_sdot_i8(a.view_of(), b.view_of())
+    assert sdot_i8([], []) == 0
+
+    // Property test across lengths 0..135
+    verify.property(seed: 606, trials: 250) { mut t =>
+        let dim = t.uint_span(0, 135)
+        let va: Vec<i8> = Vec.with_capacity(dim)
+        let vb: Vec<i8> = Vec.with_capacity(dim)
+        for _i in 0..dim {
+            va.push((t.uint_span(0, 255).to_i64() - 128).to_i8())
+            vb.push((t.uint_span(0, 255).to_i64() - 128).to_i8())
+        }
+        sdot_i8(va.view_of(), vb.view_of()) == scalar_sdot_i8(va.view_of(), vb.view_of())
+    }
+
+    // Quantizer encode / decode / zero-vector accuracy
+    let sample: Vec<f32> = [0.0, -3.5, 1.75, 7.0, -7.0, 0.25, 2.1, -0.9, 5.5]
+    let (q, enc) = quantize_sq8(sample.view_of())
+    assert enc.len() == sample.len()
+    let dec = q.decode(enc.view_of())
+    assert dec.len() == sample.len()
+    let max_step = q.scale.to_f64() * 0.5 + 1e-5
+    for i in 0..sample.len() {
+        assert approx_eq(dec[i].to_f64(), sample[i].to_f64(), max_step)
+    }
+
+    // Zero vector quantizes cleanly to all zeros
+    let zeros: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+    let (qz, enc_z) = quantize_sq8(zeros.view_of())
+    assert qz.inv_scale == 0.0
+    for i in 0..enc_z.len() { assert enc_z[i] == 0 }
+
+    // encode_into / quantize_sq8_into reuse buffer
+    let buf: Vec<i8> = Vec.with_capacity(sample.len())
+    let q2 = quantize_sq8_into(sample.view_of(), mut buf)
+    assert approx_eq(q2.scale.to_f64(), q.scale.to_f64(), 1e-7)
+    assert buf.len() == enc.len()
+    for i in 0..buf.len() { assert buf[i] == enc[i] }
+}
+
+test "search_with zero heap allocations verified by budget across metrics and large ef" {
+    let dim: u64 = 32
+    let n: u64 = 400
+    let k: u64 = 10
+    let metrics: Vec<Metric> = [.Cosine, .L2, .InnerProduct]
+
+    for mi in 0..metrics.len() {
+        let metric = metrics[mi]
+        let idx = Index.new(Config {
+            dim
+            metric
+            m: 16
+            ef_construction: 64
+            ef_search: 64
+        })
+        let rng: u64 = 0xabcdef0123456789 + mi * 17
+        for i in 0..n {
+            let v = make_rand_vec(mut rng, dim)
+            idx.insert(2000 + i, v.view_of())?
+        }
+
+        // Test both normal ef=64 and large ef=300 (past 256-item stack sort cutoff)
+        let efs: Vec<u64> = [64, 300]
+        for ei in 0..efs.len() {
+            let ef = efs[ei]
+            let ws = idx.workspace(ef)
+            let out: Vec<Hit> = Vec.with_capacity(k)
+            let warm_q = make_rand_vec(mut rng, dim)
+            idx.search_with(warm_q.view_of(), k, ef, mut ws, mut out)
+
+            // Steady-state queries MUST perform 0 heap allocations and match search_with_ef exactly
+            for _q in 0..10 {
+                let qv = make_rand_vec(mut rng, dim)
+                run_zero_alloc_search(idx, qv.view_of(), k, ef, mut ws, mut out)
+                let ref_hits = idx.search_with_ef(qv.view_of(), k, ef)
+                assert out.len() == ref_hits.len()
+                for j in 0..out.len() {
+                    assert out[j].doc_id == ref_hits[j].doc_id
+                    assert approx_eq(out[j].distance, ref_hits[j].distance, 1e-12)
+                }
+            }
+        }
+    }
+}
+
+test "sq8 index recall >= 95% across metrics and zero-alloc search_with" {
+    let dim: u64 = 32
+    let n: u64 = 400
+    let k: u64 = 10
+    let num_queries: u64 = 15
+    let metrics: Vec<Metric> = [.Cosine, .L2, .InnerProduct]
+
+    for mi in 0..metrics.len() {
+        let metric = metrics[mi]
+        let sq8 = Sq8Index.new(Config {
+            dim
+            metric
+            m: 16
+            ef_construction: 64
+            ef_search: 64
+        })
+        assert sq8.is_empty()
+
+        let rng: u64 = 0x7777_8888_9999_0001 + mi * 31
+        let corpus: Vec<Vec<f32>> = Vec.with_capacity(n)
+        for i in 0..n {
+            let v = make_rand_vec(mut rng, dim)
+            sq8.insert(3000 + i, v.view_of())?
+            corpus.push(move v)
+        }
+        assert sq8.len() == n && !sq8.is_empty()
+
+        let ws = sq8.workspace(64)
+        let out: Vec<Hit> = Vec.with_capacity(k)
+        // Warmup once
+        sq8.search_with(corpus[0].view_of(), k, 64, 40, mut ws, mut out)
+
+        let matched: u64 = 0
+        for _q in 0..num_queries {
+            let qv = make_rand_vec(mut rng, dim)
+            let exact: Vec<(u64, f64)> = Vec.with_capacity(n)
+            for i in 0..n {
+                exact.push((3000 + i, distance(metric, qv.view_of(), corpus[i].view_of())))
+            }
+            exact.sort_by { a, b =>
+                if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else { a.0.cmp(b.0) }
+            }
+            // Zero-allocation SQ8 + exact f32 rescore search
+            run_zero_alloc_sq8_search(sq8, qv.view_of(), k, 64, 40, mut ws, mut out)
+            assert out.len() == k
+            for ai in 0..k {
+                let doc = out[ai].doc_id
+                for ei in 0..k {
+                    if exact[ei].0 == doc {
+                        matched += 1
+                        break
+                    }
+                }
+            }
+        }
+        let recall = matched.to_f64() / (num_queries * k).to_f64()
+        assert recall >= 0.95
+
+        // Verify from_index / into_index roundtrip and default Sq8Index.search
+        let q0 = corpus[0].view_of()
+        let h_direct = sq8.search(q0, 5)
+        let unwrapped = Sq8Index.into_index(move sq8)
+        let rewrapped = Sq8Index.from_index(move unwrapped)
+        let h_re = rewrapped.search(q0, 5)
+        assert h_direct.len() == h_re.len()
+        for j in 0..h_direct.len() {
+            assert h_direct[j].doc_id == h_re[j].doc_id
+            assert approx_eq(h_direct[j].distance, h_re[j].distance, 1e-12)
+        }
+    }
+}
+
+test "hnsw recall@10 >= 95% across L2 Cosine and InnerProduct" {
+    let dim: u64 = 16
+    let n: u64 = 500
+    let k: u64 = 10
+    let num_queries: u64 = 20
+    let metrics: Vec<Metric> = [.L2, .Cosine, .InnerProduct]
+
+    for mi in 0..metrics.len() {
+        let metric = metrics[mi]
+        let idx = Index.new(Config {
+            dim
+            metric
+            m: 16
+            ef_construction: 64
+            ef_search: 64
+        })
+        let rng: u64 = 0x55aa_1234_5678_9abc + mi * 101
+        let corpus: Vec<Vec<f32>> = Vec.with_capacity(n)
+        for i in 0..n {
+            let v = make_rand_vec(mut rng, dim)
+            idx.insert(i, v.view_of())?
+            corpus.push(move v)
+        }
+
+        let matched: u64 = 0
+        for _q in 0..num_queries {
+            let qv = make_rand_vec(mut rng, dim)
+            let exact: Vec<(u64, f64)> = Vec.with_capacity(n)
+            for i in 0..n {
+                exact.push((i, distance(metric, qv.view_of(), corpus[i].view_of())))
+            }
+            exact.sort_by { a, b =>
+                if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else { a.0.cmp(b.0) }
+            }
+            let ann = idx.search(qv.view_of(), k)
+            assert ann.len() == k
+            for ai in 0..k {
+                let doc = ann[ai].doc_id
+                for ei in 0..k {
+                    if exact[ei].0 == doc {
+                        matched += 1
+                        break
+                    }
+                }
+            }
+        }
+        let recall = matched.to_f64() / (num_queries * k).to_f64()
+        assert recall >= 0.95
+    }
+}
+
+test "search_batch matches single search across empty small and parallel batches" {
+    let dim: u64 = 16
+    let idx = Index.new(Config {
+        dim
+        metric: .Cosine
+        m: 8
+        ef_construction: 32
+        ef_search: 24
+    })
+    let rng: u64 = 0xfeed_face_cafe_babe
+    for i in 0..60 {
+        let v = make_rand_vec(mut rng, dim)
+        idx.insert(100 + i, v.view_of())?
+    }
+    let queries: Vec<Vec<f32>> = Vec.with_capacity(12)
+    for _q in 0..12 {
+        queries.push(make_rand_vec(mut rng, dim))
+    }
+
+    provide { std.tasks.Tasks.Deterministic } {
+        let empty_q: Vec<Vec<f32>> = []
+        assert idx.search_batch(empty_q.view_of(), 5).is_empty()
+
+        // Small batch (<= 4 queries -> sequential fast path)
+        let small = idx.search_batch(queries.view_of()[0..3], 5)
+        assert small.len() == 3
+        for qi in 0..3 {
+            let single = idx.search(queries[qi].view_of(), 5)
+            assert small[qi].len() == single.len()
+            for j in 0..single.len() {
+                assert small[qi][j].doc_id == single[j].doc_id
+                assert approx_eq(small[qi][j].distance, single[j].distance, 1e-12)
+            }
+        }
+
+        // Larger batch (12 queries -> par_map_dynamic tiled workers)
+        let batch = idx.search_batch_with_ef(queries.view_of(), 5, 32)
+        assert batch.len() == 12
+        for qi in 0..12 {
+            let single = idx.search_with_ef(queries[qi].view_of(), 5, 32)
+            assert batch[qi].len() == single.len()
+            for j in 0..single.len() {
+                assert batch[qi][j].doc_id == single[j].doc_id
+                assert approx_eq(batch[qi][j].distance, single[j].distance, 1e-12)
+            }
+        }
     }
 }
