@@ -1,9 +1,9 @@
 /// `hnsw`: pure-Blood SIMD `f32x8` / `i8x16.sdot` vector similarity (cosine/L2/L1/IP/SQ8)
 /// and flat-arena HNSW approximate nearest-neighbor index with Zstd binary persistence.
-/// Zero `unsafe`, zero FFI, zero runtime dependencies, `caps: []`.
+/// Zero `unsafe`, zero FFI, zero runtime dependencies, `caps: [.Scheduler]`.
 Package {
     name: "hnsw"
-    version: "0.2.0"
-    caps: []
+    version: "0.2.2"
+    caps: [.Scheduler]
     test_deps: [Dep { name: "verify", source: .Blood }]
 }
