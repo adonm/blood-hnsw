@@ -4,6 +4,27 @@ priv fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
     std.f64.abs(a - b) <= tol
 }
 
+priv fn test_unpack_hnsw(encoded: [u8]) -> Vec<u8> {
+    let raw_len = encoded[4].to_u64()
+        | (encoded[5].to_u64() << 8)
+        | (encoded[6].to_u64() << 16)
+        | (encoded[7].to_u64() << 24)
+        | (encoded[8].to_u64() << 32)
+        | (encoded[9].to_u64() << 40)
+        | (encoded[10].to_u64() << 48)
+        | (encoded[11].to_u64() << 56)
+    (try std.compress.zstd.decompress(encoded[12..encoded.len()], raw_len + 64)).ok() ?? []
+}
+
+priv fn test_pack_hnsw(raw: [u8]) -> Vec<u8> {
+    let payload = std.compress.zstd.compress(raw)
+    let out = std.bytes.Bytes.with_capacity(12 + payload.len())
+    out.push_bytes(b"HNSZ")
+    out.push_u64_le(raw.len())
+    out.push_bytes(payload.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
 @overflow(wrap)
 priv fn test_rng(state: u64) -> u64 {
     let x = state ^ (state << 13)
@@ -812,6 +833,141 @@ test "hnsw recall@10 >= 95% across L2 Cosine and InnerProduct" {
         let recall = matched.to_f64() / (num_queries * k).to_f64()
         assert recall >= 0.95
     }
+}
+
+test "hnsw tombstones filtered search v2 persistence and v1 decode compatibility" {
+    let dim: u64 = 8
+    let n: u64 = 40
+    let idx = Index.new(Config {
+        dim
+        metric: .Cosine
+        m: 8
+        ef_construction: 32
+        ef_search: 32
+    })
+    let rng: u64 = 0x1122_3344_5566_7788
+    let corpus: Vec<Vec<f32>> = Vec.with_capacity(n)
+    for i in 0..n {
+        let v = make_rand_vec(mut rng, dim)
+        idx.insert(i, v.view_of())?
+        corpus.push(move v)
+    }
+
+    // Tombstone deletion via public doc_id API.
+    let q = corpus[5].view_of()
+    assert idx.search(q, 10)[0].doc_id == 5
+    assert idx.mark_deleted(5)
+    assert !idx.mark_deleted(5)
+    assert idx.is_deleted(5)
+    assert !idx.is_deleted(6)
+    assert !idx.is_deleted(999)
+
+    // Normal, workspace, and explicit-ef searches skip tombstones and keep ordering.
+    let after_del = idx.search(q, 10)
+    assert after_del.len() == 10
+    for i in 0..after_del.len() {
+        assert after_del[i].doc_id != 5
+        assert !idx.is_deleted(after_del[i].doc_id)
+        if i > 0 { assert after_del[i - 1].distance <= after_del[i].distance }
+    }
+    let ws = idx.workspace(32)
+    let out: Vec<Hit> = Vec.with_capacity(10)
+    idx.search_with(q, 10, 32, mut ws, mut out)
+    assert out.len() == 10
+    for h in out { assert h.doc_id != 5 }
+    let h_ef = idx.search_with_ef(q, 10, 32)
+    assert h_ef.len() == 10
+    for h in h_ef { assert h.doc_id != 5 }
+
+    // Filtered search with a doc-id allowlist (combined with tombstones).
+    let allowed: Vec<u64> = [1, 3, 5, 7, 9, 11]
+    let filtered = idx.search_filtered(q, 4, allowed.view_of())
+    assert filtered.len() == 4
+    let best_doc: u64 = 0
+    let best_d: f64 = 1e30
+    for ai in 0..allowed.len() {
+        let id = allowed[ai]
+        if !idx.is_deleted(id) {
+            let d = cosine_distance(q, corpus[id].view_of())
+            if d < best_d {
+                best_d = d
+                best_doc = id
+            }
+        }
+    }
+    assert filtered[0].doc_id == best_doc
+    for i in 0..filtered.len() {
+        assert allowed.contains(filtered[i].doc_id)
+        assert !idx.is_deleted(filtered[i].doc_id)
+        if i > 0 { assert filtered[i - 1].distance <= filtered[i].distance }
+    }
+    let only7: Vec<u64> = [5, 7]
+    let f7 = idx.search_filtered_with_ef(q, 5, 32, only7.view_of())
+    assert f7.len() == 1 && f7[0].doc_id == 7
+    let empty_allow: Vec<u64> = []
+    assert idx.search_filtered(q, 5, empty_allow.view_of()).is_empty()
+    let missing_allow: Vec<u64> = [999, 1000]
+    assert idx.search_filtered(q, 5, missing_allow.view_of()).is_empty()
+    assert idx.search_filtered(q, 0, allowed.view_of()).is_empty()
+
+    // v2 tombstone table roundtrip preserves deletions and exact search results.
+    let rt = Index.from_bytes(idx.to_bytes().view_of())?
+    assert rt.is_deleted(5) && !rt.is_deleted(6)
+    assert rt.search(q, 10)[0].doc_id == after_del[0].doc_id
+    assert rt.mark_deleted(3)
+    assert rt.is_deleted(3)
+    let rt_hits = rt.search(q, 10)
+    for h in rt_hits { assert h.doc_id != 5 && h.doc_id != 3 }
+
+    // SQ8 wrapper delegates tombstones and skips deleted docs during search.
+    let sq8 = Sq8Index.from_index(move rt)
+    assert sq8.is_deleted(5) && sq8.is_deleted(3)
+    assert !sq8.is_deleted(4)
+    assert sq8.mark_deleted(4)
+    assert sq8.is_deleted(4)
+    let sq_hits = sq8.search(q, 10)
+    for h in sq_hits { assert h.doc_id != 5 && h.doc_id != 3 && h.doc_id != 4 }
+
+    // All-deleted index returns empty and still roundtrips safely.
+    let tiny = Index.new(Config { dim: 4, metric: .L2, m: 4, ef_construction: 8, ef_search: 8 })
+    tiny.insert(1, [1.0, 0.0, 0.0, 0.0])?
+    tiny.insert(2, [0.0, 1.0, 0.0, 0.0])?
+    assert tiny.mark_deleted(1) && tiny.mark_deleted(2)
+    let tq: Vec<f32> = [1.0, 0.0, 0.0, 0.0]
+    assert tiny.search(tq.view_of(), 5).is_empty()
+    assert tiny.search_filtered(tq.view_of(), 5, [1, 2]).is_empty()
+    let tiny_rt = Index.from_bytes(tiny.to_bytes().view_of())?
+    assert tiny_rt.search(tq.view_of(), 5).is_empty()
+    assert tiny_rt.is_deleted(1) && tiny_rt.is_deleted(2)
+
+    // Legacy v1 payload (no tombstone tail) decodes with all nodes alive.
+    let fresh = Index.new(Config { dim: 4, metric: .L2, m: 4, ef_construction: 8, ef_search: 8 })
+    fresh.insert(11, [1.0, 0.0, 0.0, 0.0])?
+    fresh.insert(22, [0.0, 1.0, 0.0, 0.0])?
+    fresh.insert(33, [0.0, 0.0, 1.0, 0.0])?
+    let v2_raw = test_unpack_hnsw(fresh.to_bytes().view_of())
+    let legacy_raw = test_unpack_hnsw(fresh.to_bytes().view_of())
+    legacy_raw[4] = 1u8
+    legacy_raw[5] = 0u8
+    legacy_raw[6] = 0u8
+    legacy_raw[7] = 0u8
+    legacy_raw.truncate(legacy_raw.len() - 3)
+    let v1_dec = Index.from_bytes(test_pack_hnsw(legacy_raw.view_of()).view_of())?
+    assert v1_dec.len() == 3
+    assert !v1_dec.is_deleted(11)
+    assert v1_dec.search(tq.view_of(), 2)[0].doc_id == 11
+
+    // Invalid tombstone flag and truncated v2 tombstone table are rejected cleanly.
+    let bad_flag_raw = test_unpack_hnsw(fresh.to_bytes().view_of())
+    bad_flag_raw[bad_flag_raw.len() - 1] = 2u8
+    let bad_flag = try Index.from_bytes(test_pack_hnsw(bad_flag_raw.view_of()).view_of())
+    assert bad_flag is .Err(.InvalidIndex { .. })
+    let trunc_raw = test_unpack_hnsw(fresh.to_bytes().view_of())
+    trunc_raw.truncate(trunc_raw.len() - 1)
+    let trunc_dec = try Index.from_bytes(test_pack_hnsw(trunc_raw.view_of()).view_of())
+    assert trunc_dec is .Err(.InvalidIndex { .. })
+    // `v2_raw` sanity: unmodified raw output stays valid.
+    assert Index.from_bytes(test_pack_hnsw(v2_raw.view_of()).view_of())?.len() == 3
 }
 
 test "search_batch matches single search across empty small and parallel batches" {

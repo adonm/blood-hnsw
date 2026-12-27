@@ -119,6 +119,23 @@ pub fn bench_search_workspace_l2_1000x128(mut b: std.perf.Bencher) -> u64 {
     acc
 }
 
+pub fn bench_insert_500x64(mut b: std.perf.Bencher) -> u64 {
+    let rng: u64 = 99
+    let vecs: Vec<Vec<f32>> = Vec.with_capacity(500)
+    for _i in 0..500 {
+        vecs.push(bench_make_vec(mut rng, 64))
+    }
+    let acc: u64 = 0
+    while b.step() {
+        let idx = Index.new(Config { dim: 64, metric: .Cosine, m: 16, ef_construction: 64, ef_search: 64 })
+        for i in 0..500 {
+            let _ = try idx.insert(i, vecs[i].view_of())
+        }
+        acc = acc.wrapping_add(idx.len())
+    }
+    acc
+}
+
 pub fn bench_search_sq8_rescore_1000x128(mut b: std.perf.Bencher) -> u64 {
     let rng: u64 = 42
     let idx = Index.new(Config { dim: 128, metric: .Cosine, m: 16, ef_construction: 64, ef_search: 64 })
