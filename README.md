@@ -16,7 +16,7 @@ Pure-[Blood](https://github.com/anomalyco/blood) (`caps: []`, zero runtime depen
 
 ## Installation
 
-Add `hnsw` to your Blood package (targets Blood `v0.0.25`):
+Add `hnsw` to your Blood package (targets Blood `v0.0.26`):
 
 ```sh
 blood pkg add --name hnsw github:adonm/blood-hnsw@v0.2.0
