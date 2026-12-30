@@ -1,5 +1,7 @@
 # blood-hnsw (`hnsw`)
 
+[![BloodPkg](https://bloodpkg.org/badge/adonm/blood-hnsw.svg)](https://bloodpkg.org/pkg/adonm/blood-hnsw/)
+
 Pure-[Blood](https://github.com/anomalyco/blood) (`caps: []`, zero runtime dependencies, zero FFI) SIMD `f32x8` & `i8x16.sdot` vector similarity kernels (cosine, L2, L1, inner product, SQ8) and flat-arena **HNSW** approximate nearest-neighbor graph index with zero-allocation query workspaces, SQ8+rescore search, parallel batch search, and portable Zstd binary persistence.
 
 ## Features
